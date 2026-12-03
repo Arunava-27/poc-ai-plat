@@ -1,6 +1,7 @@
 """Minimal client for any OpenAI-compatible chat endpoint (Ollama, llama.cpp, vLLM)."""
 import json
 import re
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -11,11 +12,13 @@ class LLMError(Exception):
 
 
 class LLMClient:
-    def __init__(self, base_url, model, api_key="", timeout=600):
+    def __init__(self, base_url, model, api_key="", timeout=600, log_path=None):
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.api_key = api_key
         self.timeout = timeout
+        self.log_path = log_path
+        self.history = []  # one record per chat request, newest last
 
     def _request(self, path, payload=None, timeout=None):
         headers = {"Content-Type": "application/json"}
@@ -37,18 +40,50 @@ class LLMClient:
         return [m.get("id") for m in data.get("data", [])]
 
     def chat(self, messages, tools):
-        data = self._request("/chat/completions", {
-            "model": self.model,
-            "messages": messages,
-            "tools": tools,
-            "temperature": 0.2,
-        })
-        try:
-            msg = data["choices"][0]["message"]
-        except (KeyError, IndexError, TypeError) as e:
-            raise LLMError(f"Unexpected response from model server: {str(data)[:300]}") from e
+        payload = {"model": self.model, "messages": messages, "tools": tools, "temperature": 0.2}
         names = {t["function"]["name"] for t in tools}
-        return normalise(msg, names)
+        text, calls = self._complete(payload, names)
+        if not text and not calls:
+            # Thinking models sometimes put the whole answer in their hidden reasoning.
+            text, calls = self._complete({**payload, "reasoning_effort": "none"}, names)
+        return text, calls
+
+    def _complete(self, payload, names):
+        began = time.monotonic()
+        record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "status": "error"}
+        try:
+            data = self._request("/chat/completions", payload)
+            try:
+                msg = data["choices"][0]["message"]
+            except (KeyError, IndexError, TypeError) as e:
+                raise LLMError(f"Unexpected response from model server: {str(data)[:300]}") from e
+            text, calls = normalise(msg, names)
+            usage = data.get("usage") or {}
+            record.update(status="ok" if text or calls else "empty",
+                          prompt_tokens=usage.get("prompt_tokens", 0),
+                          reply_tokens=usage.get("completion_tokens", 0),
+                          tools=[c["name"] for c in calls])
+            return text, calls
+        except LLMError as e:
+            record["error"] = str(e)
+            raise
+        except KeyboardInterrupt:
+            record["status"] = "stopped"
+            raise
+        finally:
+            record["seconds"] = round(time.monotonic() - began, 1)
+            self._log(record)
+
+    def _log(self, record):
+        """Remember a request. Prompts and file contents are deliberately not logged."""
+        self.history.append(record)
+        if self.log_path:
+            try:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(record) + "\n")
+            except OSError:
+                pass  # logging must never break a session
 
 
 def normalise(msg, tool_names):

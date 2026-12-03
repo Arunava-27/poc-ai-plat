@@ -99,6 +99,7 @@ You can also pass the folder: `poc-agent path/to/project`.
 | `--model` / `MODEL_NAME` | Model name on that server (default `qwen3.5:9b`) |
 | `MODEL_API_KEY` | Sent as a bearer token, if your server needs one |
 | `--auto-accept` | Accept edits without asking |
+| `--context` | Context window set on the model server (default 16384) |
 
 ## Using it
 
@@ -114,9 +115,37 @@ Type a request at the `>` prompt. Every edit is shown as a diff: `y` accepts, En
 | `/undo` | Restore files the agent edited in its last turn, unless you changed them since |
 | `/auto on\|off` | Toggle auto-accept for edits |
 | `/init` | Make the folder a git repository |
+| `/doctor` | Check the model server and git, and send a test request |
+| `/requests [n]` | Recent model requests: duration, tokens, errors |
 | `/exit` | Quit |
 
 The agent never commits on its own.
+
+## Monitoring
+
+**On the model machine**, a live view of Ollama, GPU, SSH connections, finished requests and
+warnings (Linux with systemd; your user needs to be able to read the journal, e.g. group `adm`):
+
+```bash
+./poc-monitor
+```
+
+For the raw log:
+
+```bash
+journalctl -u ollama -f
+```
+
+**On the app machine**, use `/doctor` and `/requests`. Requests are logged to
+`~/.poc-agent/requests.log` (times, token counts and errors, never prompts or file contents).
+
+| Symptom | Likely cause |
+| --- | --- |
+| "Cannot talk to model server" | SSH tunnel window closed, or Ollama stopped |
+| Monitor shows no SSH connection | The tunnel is not open |
+| Spinner past 90 s, GPU busy | The model is slow; wait, or Ctrl+C |
+| Spinner running, GPU idle, no new requests | The request is not arriving; restart the tunnel |
+| Model mostly on CPU | Not enough free video memory; close other GPU programs |
 
 ## Try it without a model
 

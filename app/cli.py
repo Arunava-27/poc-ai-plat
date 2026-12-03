@@ -3,25 +3,19 @@
     poc-agent [folder] --model-url http://127.0.0.1:11434/v1 --model qwen3.5:9b
 """
 import argparse
+import json
 import os
 import sys
+import time
 from pathlib import Path
 
 from . import gitops
 from .agent import Session
 from .llm import LLMClient, LLMError
+from .ui import SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
 
-try:
-    import readline  # noqa: F401  (line editing and history for input())
-except ImportError:
-    pass  # Windows consoles have line editing built in
+HELP = """Type what you want built or changed.
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import termios
-
-HELP = """Type what you want built or changed. Commands:
   /status            changed files (* = edited by the agent)
   /diff [file]       show uncommitted changes
   /commit <message>  commit the files the agent edited
@@ -30,95 +24,14 @@ HELP = """Type what you want built or changed. Commands:
   /undo              revert the agent's edits from its last turn
   /auto on|off       accept edits without asking (commands always ask)
   /init              make this folder a git repository
+  /doctor            check the model server, git and settings
+  /requests [n]      recent model requests: time, duration, tokens, errors
   /help              this text
-  /exit              quit (or Ctrl+D)
+  /exit              quit (or Ctrl+D; on Windows Ctrl+Z then Enter)
+
 Ctrl+C stops the agent while it works."""
 
-COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
-STYLES = {"dim": "2", "bold": "1", "red": "31", "green": "32", "yellow": "33", "cyan": "36"}
-
-
-def clean(text):
-    """Make control characters visible, so model or file text cannot rewrite the terminal."""
-    return "".join(c if c in "\n\t" or c.isprintable() else repr(c)[1:-1] for c in text)
-
-
-def paint(text, style):
-    text = clean(text)
-    return f"\033[{STYLES[style]}m{text}\033[0m" if COLOR else text
-
-
-def format_diff(diff):
-    lines = []
-    for line in diff.split("\n"):
-        line = line.removesuffix("\r")
-        if line.startswith(("+++", "---")):
-            lines.append(paint(line, "bold"))
-        elif line.startswith("+"):
-            lines.append(paint(line, "green"))
-        elif line.startswith("-"):
-            lines.append(paint(line, "red"))
-        elif line.startswith("@@"):
-            lines.append(paint(line, "cyan"))
-        else:
-            lines.append(clean(line))
-    return "\n".join(lines).rstrip("\n")
-
-
-class TerminalUI:
-    def __init__(self):
-        self.session = None
-
-    def thinking(self):
-        print(paint("… thinking (Ctrl+C to stop)", "dim"), flush=True)
-
-    def show(self, event):
-        kind = event["kind"]
-        if kind == "assistant":
-            print("\n" + clean(event["text"]) + "\n")
-        elif kind == "diff":
-            print(format_diff(event["diff"]))
-        elif kind == "info":
-            print(paint(event["text"], "yellow"))
-        elif kind == "error":
-            print(paint("Error: " + event["text"], "red"))
-        elif kind == "tool":
-            mark, style = {"ok": ("✓", "dim"), "rejected": ("✗ rejected", "yellow"),
-                           "error": ("! failed", "red")}[event["status"]]
-            print(paint(f"{mark} {event['name']}: {event['summary']}", style))
-            if event["detail"]:
-                lines = event["detail"].rstrip().split("\n")
-                if len(lines) > 20:
-                    lines = lines[:20] + [f"… {len(lines) - 20} more lines"]
-                print(paint("\n".join("    " + line for line in lines), "dim"))
-
-    def approve(self, request):
-        if request["type"] == "edit":
-            print("\n" + format_diff(request["diff"]))
-            question = f"Apply this edit to {clean(request['path'])}? [y]es / [N]o / [a]ll edits: "
-        else:
-            print("\n" + paint("The agent wants to run:", "bold"))
-            print("    " + clean(request["command"]).replace("\n", "\n    "))
-            question = "Run it? [y]es / [N]o: "
-        answer = ask(question)
-        if answer == "a" and request["type"] == "edit":
-            self.session.auto_accept = True
-            return True
-        return answer in ("y", "yes")
-
-
-def ask(question):
-    if sys.stdin.isatty():  # keys typed while waiting must not approve anything
-        if os.name == "nt":
-            while msvcrt.kbhit():
-                msvcrt.getwch()
-        else:
-            termios.tcflush(sys.stdin, termios.TCIFLUSH)
-    try:
-        return input(question).strip().lower()
-    except EOFError:
-        print()
-        return ""
+LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
 
 
 def require_repo(root):
@@ -183,6 +96,10 @@ def command(session, line):
     elif name == "/auto" and rest in ("on", "off"):
         session.auto_accept = rest == "on"
         print("Auto-accept edits is " + rest)
+    elif name == "/doctor":
+        doctor(session)
+    elif name == "/requests":
+        show_requests(int(rest) if rest.isdigit() else 10)
     elif name == "/init":
         if gitops.is_repo(root):
             print("Already a git repository.")
@@ -204,6 +121,67 @@ def check_model(client):
     return None
 
 
+def doctor(session):
+    client = session.client
+
+    def report(good, text):
+        print(paint(f"  {SYM['ok'] if good else SYM['no']} {text}", "green" if good else "red"))
+
+    began = time.monotonic()
+    problem = check_model(client)
+    if problem:
+        report(False, problem)
+        print("    Check that the SSH tunnel window is open and Ollama is running on the model machine.")
+    else:
+        report(True, f"model server answers in {time.monotonic() - began:.2f}s and has {client.model}")
+        print(paint("    sending a test request (the first one can take a minute)...", "dim"))
+        began = time.monotonic()
+        try:
+            client.chat([{"role": "user", "content": "Reply with the single word: ready"}], [])
+            report(True, f"model replied in {time.monotonic() - began:.1f}s")
+        except LLMError as e:
+            report(False, str(e))
+    try:
+        repo = gitops.is_repo(session.ws.root)
+        report(repo, "folder is a git repository" if repo else "folder is not a git repository (/init)")
+    except OSError:
+        report(False, "git is not installed or not on PATH")
+    print(paint(f"    request log: {LOG_PATH}", "dim"))
+
+
+def show_requests(count):
+    try:
+        lines = LOG_PATH.read_text(encoding="utf-8").splitlines()[-count:]
+    except OSError:
+        lines = []
+    if not lines:
+        print("No requests logged yet.")
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        detail = r.get("error") or (f"{r.get('prompt_tokens', 0)} in, {r.get('reply_tokens', 0)} out  "
+                                    + ", ".join(r.get("tools", [])))
+        color = {"ok": "green", "error": "red"}.get(r["status"], "yellow")
+        print(f"  {clean(r['time'])}  " + paint(f"{r['status']:<7}", color)
+              + f" {r['seconds']:>6}s  {clean(detail[:200])}")
+
+
+def turn_summary(client, first, seconds, context):
+    """One line after each turn: how long it took and how full the model's context is."""
+    records = client.history[first:]
+    if not records:
+        return
+    used = max(r.get("prompt_tokens", 0) for r in records)
+    text = f"{seconds:.0f}s, {len(records)} model request(s)"
+    if used:
+        text += f", context {used / context:.0%} full"
+    print("\n" + paint(text, "dim"))
+    if used > 0.85 * context:
+        print(paint("The context is nearly full. Restart poc-agent before a new task.", "yellow"))
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="poc-agent", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -211,6 +189,7 @@ def main(argv=None):
     p.add_argument("--model-url", default=os.environ.get("MODEL_URL", "http://127.0.0.1:11434/v1"))
     p.add_argument("--model", default=os.environ.get("MODEL_NAME", "qwen3.5:9b"))
     p.add_argument("--auto-accept", action="store_true", help="accept edits without asking")
+    p.add_argument("--context", type=int, default=16384, help="context window set on the model server")
     args = p.parse_args(argv)
     sys.stdout.reconfigure(errors="replace")
     if os.name == "nt":
@@ -219,13 +198,12 @@ def main(argv=None):
     root = Path(args.folder).expanduser()
     if not root.is_dir():
         p.error(f"not a folder: {args.folder}")
-    client = LLMClient(args.model_url, args.model, os.environ.get("MODEL_API_KEY", ""))
+    client = LLMClient(args.model_url, args.model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
     ui = TerminalUI()
     session = ui.session = Session(root, client, ui)
     session.auto_accept = args.auto_accept
 
-    print(paint("poc-agent", "bold") + f"  {clean(str(session.ws.root))}")
-    print(paint(f"model {args.model} at {args.model_url}   /help for commands", "dim"))
+    ui.banner(str(session.ws.root), args.model, args.model_url)
     problem = check_model(client)
     if problem:
         print(paint("Warning: " + problem, "red"))
@@ -234,7 +212,7 @@ def main(argv=None):
 
     while True:
         try:
-            line = input("\n> ").strip()
+            line = read_prompt()
         except EOFError:
             print()
             return
@@ -248,7 +226,9 @@ def main(argv=None):
                 if not command(session, line):
                     return
             else:
+                first, began = len(client.history), time.monotonic()
                 session.send(line)
+                turn_summary(client, first, time.monotonic() - began, args.context)
         except KeyboardInterrupt:
             print()
         except (gitops.GitError, OSError) as e:

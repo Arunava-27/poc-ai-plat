@@ -20,7 +20,7 @@ When the task is done, reply with a short summary and no tool call."""
 class Session:
     """One conversation about one folder.
 
-    ui must provide approve(request) -> bool, show(event) and thinking().
+    ui must provide approve(request) -> bool, show(event), thinking(label) and idle().
     Ctrl+C (KeyboardInterrupt) anywhere inside a turn stops that turn.
     """
 
@@ -51,6 +51,7 @@ class Session:
             self._close_open_calls()
             self.emit("error", text=f"Agent crashed: {e!r}")
         finally:
+            self.ui.idle()
             if edits:
                 self.turns.append(edits)
 
@@ -110,6 +111,7 @@ class Session:
                 if not self.ui.approve({"type": "command", "command": command}):
                     self.emit("tool", name=name, summary=command, status="rejected", detail="")
                     return "The user rejected this command. It was not run."
+                self.ui.thinking("running command")
                 result = self.ws.run_command(command)
                 self.emit("tool", name=name, summary=command, status="ok", detail=result)
                 return result

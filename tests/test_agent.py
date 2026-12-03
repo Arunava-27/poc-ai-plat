@@ -6,9 +6,9 @@ import unittest
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from app import cli, gitops, tools
+from app import cli, gitops, monitor, tools, ui
 from app.agent import Session
-from app.llm import LLMClient, normalise
+from app.llm import LLMClient, LLMError, normalise
 from tests import fake_model
 
 
@@ -76,7 +76,10 @@ class ScriptedUI:
     def __init__(self):
         self.answers, self.events, self.requests = [], [], []
 
-    def thinking(self):
+    def thinking(self, label="thinking"):
+        pass
+
+    def idle(self):
         pass
 
     def show(self, event):
@@ -141,6 +144,57 @@ class AgentTests(Base):
         results = [m["tool_call_id"] for m in self.session.messages if m["role"] == "tool"]
         self.assertEqual(calls, results)
         self.assertEqual(self.session.touched(), ["hello.py"])
+
+
+class EmptyReplyTests(unittest.TestCase):
+    def test_retried_with_thinking_off(self):
+        sent = []
+
+        def request(path, payload=None, timeout=None):
+            sent.append(payload)
+            content = "" if len(sent) == 1 else "done"
+            return {"choices": [{"message": {"content": content, "reasoning": "hm"}}]}
+
+        client = LLMClient("http://unused", "fake")
+        client._request = request
+        self.assertEqual(client.chat([], tools.SPECS), ("done", []))
+        self.assertEqual([p.get("reasoning_effort") for p in sent], [None, "none"])
+
+
+class RequestLogTests(unittest.TestCase):
+    def test_requests_are_logged_without_content(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            client = LLMClient("http://127.0.0.1:9/v1", "fake", log_path=Path(tmp) / "log")
+            with self.assertRaises(LLMError):
+                client.chat([{"role": "user", "content": "secret prompt"}], [])
+            text = (Path(tmp) / "log").read_text()
+        self.assertIn('"status": "error"', text)
+        self.assertNotIn("secret prompt", text)
+
+
+class MonitorTests(unittest.TestCase):
+    def test_log_parsing(self):
+        log = (
+            'x ollama[1]: [GIN] 2026/12/03 - 17:56:45 | 200 |    2.21s |  127.0.0.1 | POST     "/v1/chat/completions"\n'
+            'x ollama[1]: [GIN] 2026/12/03 - 17:57:00 | 500 |     1m2s |  127.0.0.1 | POST     "/v1/chat/completions"\n'
+            'x ollama[1]: [GIN] 2026/12/03 - 17:57:01 | 200 |    28.4µs |  127.0.0.1 | GET      "/api/ps"\n'
+            'x ollama[1]: time=1 level=WARN msg="truncating input prompt"\n')
+        requests, problems = monitor.parse_log(log)
+        self.assertEqual([(r["status"], r["took"]) for r in requests], [(200, "2.21s"), (500, "1m2s")])
+        self.assertEqual(problems, ['time=1 level=WARN msg="truncating input prompt"'])
+
+
+class DisplayTests(unittest.TestCase):
+    def test_diff_has_line_numbers(self):
+        shown = ui.format_diff(tools.diff_text("a", "one\ntwo\n", "one\n2\n"))
+        self.assertIn("2 - two", shown)
+        self.assertIn("2 + 2", shown)
+
+    def test_long_commands_are_wrapped_not_cut(self):
+        command = "echo " + "a" * 300 + " && rm END"
+        shown = ui.box([(command, None)])
+        self.assertEqual("".join(line[2:-2].strip() for line in shown.split("\n")[1:-1]).replace(" ", ""),
+                         command.replace(" ", ""))
 
 
 class TerminalTests(unittest.TestCase):
