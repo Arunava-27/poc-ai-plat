@@ -99,6 +99,8 @@ You can also pass the folder: `poc-agent path/to/project`.
 | `--model` / `MODEL_NAME` | Model name on that server (default `qwen3.5:9b`) |
 | `MODEL_API_KEY` | Sent as a bearer token, if your server needs one |
 | `--auto-accept` | Accept edits without asking |
+| `-c` / `--continue` | Continue the latest session for the folder |
+| `--think on\|hidden\|off` | Show the model's thinking (default), hide it, or turn it off |
 | `--context` | Context window set on the model server (default 16384) |
 
 ## Using it
@@ -115,11 +117,24 @@ Type a request at the `>` prompt. Every edit is shown as a diff: `y` accepts, En
 | `/undo` | Restore files the agent edited in its last turn, unless you changed them since |
 | `/auto on\|off` | Toggle auto-accept for edits |
 | `/init` | Make the folder a git repository |
+| `/think on\|hidden\|off` | Same choice as `--think`; `off` is fastest, with less careful answers |
+| `/new` | Start a fresh conversation |
+| `/sessions`, `/resume [n]` | List and continue saved conversations |
 | `/doctor` | Check the model server and git, and send a test request |
 | `/requests [n]` | Recent model requests: duration, tokens, errors |
 | `/exit` | Quit |
 
 The agent never commits on its own.
+
+- **Streaming:** replies appear as the model writes them. A tool call (such as writing a large
+  file) arrives in one piece, so the spinner runs until it is ready.
+- **`@file`:** mention `@path/to/file` in a prompt to attach its content.
+- **`AGENTS.md`:** put project rules in this file at the top of the folder (first 4000 characters
+  are sent with every request).
+- **Repeats:** a call you rejected, or a command that failed with nothing changed since, is not
+  run or asked again in the same turn. After three such repeats the turn stops.
+- **Sessions** are saved under `~/.poc-agent/sessions/`. They contain your prompts, the file
+  contents the agent read and the before/after text used by undo. The newest 30 per folder are kept.
 
 ## Monitoring
 
@@ -170,6 +185,4 @@ python3 -m unittest
 - Approved commands are **not sandboxed** and run with your user's permissions. Undo does not
   revert what a command did.
 - File tools are confined to the opened folder and cannot touch `.git`.
-- Conversation history and undo are lost when you quit.
-- Replies are not streamed.
 - A 9B model is far weaker than Claude: give it small, specific tasks.

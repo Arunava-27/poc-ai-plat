@@ -40,7 +40,31 @@ class Handler(BaseHTTPRequestHandler):
         step = 0
         for message in request["messages"]:
             step = 0 if message["role"] == "user" else step + (message["role"] == "assistant")
-        self.send({"choices": [{"message": SCRIPT[min(step, len(SCRIPT) - 1)]}]})
+        message = SCRIPT[min(step, len(SCRIPT) - 1)]
+        if request.get("stream"):
+            self.stream(message)
+        else:
+            self.send({"choices": [{"message": message}]})
+
+    def stream(self, message):
+        """The same reply in pieces, as server-sent events."""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+        deltas = [{"reasoning": "Let me think "}, {"reasoning": "about it."}]
+        text = message["content"]
+        deltas += [{"content": text[i:i + 5]} for i in range(0, len(text), 5)]
+        for index, call in enumerate(message.get("tool_calls", [])):
+            name, arguments = call["function"]["name"], call["function"]["arguments"]
+            deltas.append({"tool_calls": [{"index": index, "id": call["id"], "function": {"name": name}}]})
+            deltas += [{"tool_calls": [{"index": index, "function": {"arguments": arguments[i:i + 7]}}]}
+                       for i in range(0, len(arguments), 7)]
+        chunks = [{"choices": [{"delta": d}]} for d in deltas]
+        chunks.append({"choices": [{"delta": {}, "finish_reason": "stop"}]})
+        chunks.append({"choices": [], "usage": {"prompt_tokens": 100, "completion_tokens": 10}})
+        for chunk in chunks:
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+        self.wfile.write(b"data: [DONE]\n\n")
 
 
 if __name__ == "__main__":

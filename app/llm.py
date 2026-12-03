@@ -1,4 +1,5 @@
 """Minimal client for any OpenAI-compatible chat endpoint (Ollama, llama.cpp, vLLM)."""
+import http.client
 import json
 import re
 import time
@@ -20,39 +21,93 @@ class LLMClient:
         self.log_path = log_path
         self.history = []  # one record per chat request, newest last
 
-    def _request(self, path, payload=None, timeout=None):
+    def _open(self, path, payload=None, timeout=None):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request(self.base_url + path, data=data, headers=headers)
         try:
-            with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-                return json.load(resp)
+            return urllib.request.urlopen(req, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as e:
             body = e.read().decode(errors="replace")[:500]
             raise LLMError(f"Model server returned HTTP {e.code}: {body}") from e
-        except (urllib.error.URLError, OSError, ValueError) as e:
-            raise LLMError(f"Cannot talk to model server at {self.base_url}: {e}") from e
+        except (urllib.error.URLError, OSError, ValueError, http.client.HTTPException) as e:
+            raise self._unreachable(e) from e
+
+    def _unreachable(self, error):
+        return LLMError(f"Cannot talk to model server at {self.base_url}: {error}")
+
+    def _request(self, path, payload=None, timeout=None):
+        try:
+            with self._open(path, payload, timeout) as resp:
+                return json.load(resp)
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            raise self._unreachable(e) from e
+
+    def _stream(self, payload, on_delta, record):
+        """Read a streamed reply, reporting text as it arrives. Returns the same shape as _request."""
+        payload = {**payload, "stream": True, "stream_options": {"include_usage": True}}
+        began = time.monotonic()
+        content, calls, slots, usage, finished = [], [], {}, {}, False
+        try:
+            with self._open("/chat/completions", payload) as resp:
+                if "event-stream" not in resp.headers.get("Content-Type", ""):
+                    return json.load(resp)  # a server that ignores "stream"
+                for raw in resp:
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    if line[5:].strip() == "[DONE]":
+                        finished = True
+                        break
+                    chunk = json.loads(line[5:])
+                    if chunk.get("error"):
+                        raise LLMError(f"Model server reported: {str(chunk['error'])[:300]}")
+                    usage = chunk.get("usage") or usage
+                    for choice in chunk.get("choices") or []:
+                        delta = choice.get("delta") or {}
+                        reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+                        if reasoning or delta.get("content") or delta.get("tool_calls"):
+                            record.setdefault("first_token", round(time.monotonic() - began, 1))
+                        if reasoning:
+                            on_delta("reasoning", reasoning)
+                        if delta.get("content"):
+                            content.append(delta["content"])
+                            on_delta("content", delta["content"])
+                        for part in delta.get("tool_calls") or []:
+                            add_call_part(calls, slots, part)
+                        finished = finished or bool(choice.get("finish_reason"))
+        except (OSError, ValueError, AttributeError, http.client.HTTPException) as e:
+            raise self._unreachable(e) from e
+        if not finished:
+            raise LLMError("The connection closed before the reply was complete. Check the tunnel.")
+        return {"choices": [{"message": {"content": "".join(content), "tool_calls": calls}}], "usage": usage}
 
     def list_models(self):
         data = self._request("/models", timeout=5)
         return [m.get("id") for m in data.get("data", [])]
 
-    def chat(self, messages, tools):
+    def chat(self, messages, tools, on_delta=None, think=True):
+        """Ask for the next reply. With on_delta(kind, text) the reply is streamed."""
         payload = {"model": self.model, "messages": messages, "tools": tools, "temperature": 0.2}
+        if not think:
+            payload["reasoning_effort"] = "none"
         names = {t["function"]["name"] for t in tools}
-        text, calls = self._complete(payload, names)
+        text, calls = self._complete(payload, names, on_delta)
         if not text and not calls:
             # Thinking models sometimes put the whole answer in their hidden reasoning.
-            text, calls = self._complete({**payload, "reasoning_effort": "none"}, names)
+            text, calls = self._complete({**payload, "reasoning_effort": "none"}, names, on_delta)
         return text, calls
 
-    def _complete(self, payload, names):
+    def _complete(self, payload, names, on_delta=None):
         began = time.monotonic()
         record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "status": "error"}
         try:
-            data = self._request("/chat/completions", payload)
+            if on_delta:
+                data = self._stream(payload, on_delta, record)
+            else:
+                data = self._request("/chat/completions", payload)
             try:
                 msg = data["choices"][0]["message"]
             except (KeyError, IndexError, TypeError) as e:
@@ -84,6 +139,20 @@ class LLMClient:
                     f.write(json.dumps(record) + "\n")
             except OSError:
                 pass  # logging must never break a session
+
+
+def add_call_part(calls, slots, part):
+    """Merge one streamed piece of a tool call into the list of calls."""
+    index = part.get("index", 0)
+    call = slots.get(index)
+    if call is None or (part.get("id") and call["id"] and part["id"] != call["id"]):
+        call = slots[index] = {"id": "", "function": {"name": "", "arguments": ""}}
+        calls.append(call)
+    call["id"] = part.get("id") or call["id"]
+    function = part.get("function") or {}
+    call["function"]["name"] = function.get("name") or call["function"]["name"]
+    arguments = function.get("arguments") or ""
+    call["function"]["arguments"] += arguments if isinstance(arguments, str) else json.dumps(arguments)
 
 
 def normalise(msg, tool_names):

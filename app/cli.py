@@ -12,6 +12,7 @@ from pathlib import Path
 from . import gitops
 from .agent import Session
 from .llm import LLMClient, LLMError
+from .store import SessionStore
 from .ui import SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
 
 HELP = """Type what you want built or changed.
@@ -24,14 +25,20 @@ HELP = """Type what you want built or changed.
   /undo              revert the agent's edits from its last turn
   /auto on|off       accept edits without asking (commands always ask)
   /init              make this folder a git repository
+  /think on|hidden|off   show the model's thinking, hide it, or turn it off (faster)
+  /new               start a fresh conversation
+  /sessions          saved conversations for this folder
+  /resume [n]        continue a saved conversation (default: the latest)
   /doctor            check the model server, git and settings
   /requests [n]      recent model requests: time, duration, tokens, errors
   /help              this text
   /exit              quit (or Ctrl+D; on Windows Ctrl+Z then Enter)
 
+Mention a file as @path to attach it. Instructions in AGENTS.md are always followed.
 Ctrl+C stops the agent while it works."""
 
 LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
+SESSIONS_PATH = Path.home() / ".poc-agent" / "sessions"
 
 
 def require_repo(root):
@@ -96,6 +103,16 @@ def command(session, line):
     elif name == "/auto" and rest in ("on", "off"):
         session.auto_accept = rest == "on"
         print("Auto-accept edits is " + rest)
+    elif name == "/think" and rest in ("on", "hidden", "off"):
+        session.think = rest
+        print("Thinking is " + rest)
+    elif name == "/new":
+        session.reset()
+        print("Started a new conversation.")
+    elif name == "/sessions":
+        list_sessions(session)
+    elif name == "/resume":
+        resume(session, int(rest) if rest.isdigit() else None)
     elif name == "/doctor":
         doctor(session)
     elif name == "/requests":
@@ -109,6 +126,34 @@ def command(session, line):
     else:
         print("Unknown command. Type /help.")
     return True
+
+
+def earlier_sessions(session):
+    return [s for s in session.store.list() if s["id"] != session.id]
+
+
+def list_sessions(session):
+    found = earlier_sessions(session)
+    if not found:
+        print("No earlier sessions for this folder.")
+    for number, s in enumerate(found, 1):
+        title = s["prompts"][0].replace("\n", " ") if s["prompts"] else ""
+        print(f"  {number:>2}  {s['when']}  {len(s['prompts']):>2} prompt(s)  {clean(title[:60])}")
+
+
+def resume(session, number=None):
+    found = earlier_sessions(session)
+    number = 1 if number is None else number
+    if not 1 <= number <= len(found):
+        print("No such session. See /sessions.")
+        return
+    session.load(found[number - 1]["id"])
+    print(paint(f"Resumed the session from {found[number - 1]['when']}.", "green"))
+    for prompt in session.prompts[-3:]:
+        print(paint(f"  {SYM['prompt']} " + prompt.replace("\n", " ")[:100], "dim"))
+    answers = [m["content"] for m in session.messages if m["role"] == "assistant" and m.get("content")]
+    if answers:
+        print(paint("  last reply: " + answers[-1].replace("\n", " ")[:300], "dim"))
 
 
 def check_model(client):
@@ -175,11 +220,14 @@ def turn_summary(client, first, seconds, context):
         return
     used = max(r.get("prompt_tokens", 0) for r in records)
     text = f"{seconds:.0f}s, {len(records)} model request(s)"
+    written = sum(r.get("reply_tokens", 0) for r in records)
+    if written:
+        text += f", {written} tokens written"
     if used:
         text += f", context {used / context:.0%} full"
     print("\n" + paint(text, "dim"))
     if used > 0.85 * context:
-        print(paint("The context is nearly full. Restart poc-agent before a new task.", "yellow"))
+        print(paint("The context is nearly full. Use /new before the next task.", "yellow"))
 
 
 def main(argv=None):
@@ -189,6 +237,10 @@ def main(argv=None):
     p.add_argument("--model-url", default=os.environ.get("MODEL_URL", "http://127.0.0.1:11434/v1"))
     p.add_argument("--model", default=os.environ.get("MODEL_NAME", "qwen3.5:9b"))
     p.add_argument("--auto-accept", action="store_true", help="accept edits without asking")
+    p.add_argument("-c", "--continue", dest="resume", action="store_true",
+                   help="continue the latest session for this folder")
+    p.add_argument("--think", choices=("on", "hidden", "off"), default="on",
+                   help="show the model's thinking (default), hide it, or turn it off")
     p.add_argument("--context", type=int, default=16384, help="context window set on the model server")
     args = p.parse_args(argv)
     sys.stdout.reconfigure(errors="replace")
@@ -200,8 +252,9 @@ def main(argv=None):
         p.error(f"not a folder: {args.folder}")
     client = LLMClient(args.model_url, args.model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
     ui = TerminalUI()
-    session = ui.session = Session(root, client, ui)
+    session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()))
     session.auto_accept = args.auto_accept
+    session.think = args.think
 
     ui.banner(str(session.ws.root), args.model, args.model_url)
     problem = check_model(client)
@@ -209,6 +262,16 @@ def main(argv=None):
         print(paint("Warning: " + problem, "red"))
     if not gitops.is_repo(session.ws.root):
         print(paint("Not a git repository. Use /init to track changes.", "yellow"))
+
+    if session.instructions():
+        print(paint("Following the instructions in AGENTS.md.", "dim"))
+    try:
+        if args.resume:
+            resume(session)
+        elif earlier_sessions(session):
+            print(paint("There is an earlier session for this folder: /resume to continue it.", "dim"))
+    except OSError as e:
+        print(paint(f"Error: {e}", "red"))
 
     while True:
         try:

@@ -101,24 +101,27 @@ def format_diff(diff):
     return "\n".join(out) if out else clean(diff)
 
 
+def format_line(line, code):
+    """Just enough markdown for chat replies. Returns (text or None, inside a code block)."""
+    if line.strip().startswith("```"):
+        return None, not code
+    if code:
+        return "    " + style(line, "cyan"), code
+    heading = re.match(r"#{1,6}\s+(.*)", line)
+    if heading:
+        return style(heading[1], "bold"), code
+    line = re.sub(r"^(\s*)[-*]\s+", lambda m: m[1] + SYM["bullet"] + " ", line)
+    line = re.sub(r"\*\*(.+?)\*\*", lambda m: style(m[1], "bold"), line)
+    line = re.sub(r"`([^`]+)`", lambda m: style(m[1], "cyan"), line)
+    return line, code
+
+
 def format_markdown(text):
-    """Just enough markdown for chat replies: headings, bullets, bold, code."""
     out, code = [], False
     for line in clean(text).split("\n"):
-        if line.strip().startswith("```"):
-            code = not code
-            continue
-        if code:
-            out.append("    " + style(line, "cyan"))
-            continue
-        heading = re.match(r"#{1,6}\s+(.*)", line)
-        if heading:
-            out.append(style(heading[1], "bold"))
-            continue
-        line = re.sub(r"^(\s*)[-*]\s+", lambda m: m[1] + SYM["bullet"] + " ", line)
-        line = re.sub(r"\*\*(.+?)\*\*", lambda m: style(m[1], "bold"), line)
-        line = re.sub(r"`([^`]+)`", lambda m: style(m[1], "cyan"), line)
-        out.append(line)
+        shown, code = format_line(line, code)
+        if shown is not None:
+            out.append(shown)
     return "\n".join(out)
 
 
@@ -128,26 +131,39 @@ class Spinner:
     def __init__(self):
         self.thread = None
         self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.label = ""
 
     def start(self, label):
         self.stop()
+        self.label = label
         if not sys.stdout.isatty() or not COLOR:
             print(f"... {label} (Ctrl+C to stop)", flush=True)
             return
         self.done = threading.Event()
-        self.thread = threading.Thread(target=self._spin, args=(label, self.done), daemon=True)
+        self.thread = threading.Thread(target=self._spin, args=(self.done,), daemon=True)
         self.thread.start()
 
-    def _spin(self, label, done):
+    def _spin(self, done):
         began = time.monotonic()
         for frame in itertools.cycle(FRAMES):
             seconds = int(time.monotonic() - began)
             hint = "Ctrl+C to stop" if seconds < 90 else "slow: check poc-monitor on the model machine"
-            line = f"{frame} {label} {seconds}s  ({hint})"[:width() - 1]
-            sys.stdout.write("\r\033[2K" + style(line, "magenta"))
-            sys.stdout.flush()
+            line = f"{frame} {self.label} {seconds}s  ({hint})"[:width() - 1]
+            with self.lock:
+                if done.is_set():
+                    return
+                sys.stdout.write("\r\033[2K" + style(line, "magenta"))
+                sys.stdout.flush()
             if done.wait(0.12):
                 return
+
+    def write(self, text):
+        """Print a line above the animation, which carries on below it."""
+        with self.lock:
+            if self.thread:
+                sys.stdout.write("\r\033[2K")
+            print(text, flush=True)
 
     def stop(self):
         if self.thread:
@@ -187,12 +203,77 @@ class TerminalUI:
     def __init__(self):
         self.session = None
         self.spinner = Spinner()
+        self._reset_stream()
+
+    def _reset_stream(self):
+        self.kind, self.buffer, self.code = None, "", False
+        self.shown = self.held = False
+        self.words = 0
 
     def thinking(self, label="thinking"):
+        self._reset_stream()
         self.spinner.start(label)
 
     def idle(self):
+        self._flush()
         self.spinner.stop()
+
+    def delta(self, kind, text):
+        """Print a streamed reply line by line as it arrives."""
+        if kind == "reasoning" and self.session and self.session.think == "hidden":
+            self.words += len(text.split())
+            self.spinner.label = f"thinking, about {self.words} words"
+            return
+        if kind != self.kind:
+            self._flush()
+            self.kind = kind
+            if kind == "reasoning":
+                self.spinner.write(style("\n  thinking:", "dim"))
+            else:
+                self.spinner.label = "writing"
+        if self.held:
+            return
+        self.buffer += text
+        while "\n" in self.buffer:
+            line, self.buffer = self.buffer.split("\n", 1)
+            self._line(line)
+        room = width() - 4
+        while len(self.buffer) > room:  # long paragraphs appear before their newline does
+            cut = self.buffer.rfind(" ", 0, room)
+            cut = cut if cut > 0 else room
+            line, self.buffer = self.buffer[:cut], self.buffer[cut:].lstrip(" ")
+            self._line(line)
+
+    def _line(self, line):
+        if self.held:
+            return
+        if self.kind == "reasoning":
+            if line.strip():
+                self.spinner.write(paint("  " + line, "dim"))
+            return
+        if not self.shown:
+            if not line.strip():
+                return
+            if line.lstrip().startswith(("{", "<tool_call", "<think", "```json")):
+                self.held = True  # probably a tool call written as text; decided once complete
+                return
+            self.spinner.write("")
+            self.shown = True
+        shown, self.code = format_line(clean(line), self.code)
+        if shown is not None:
+            self.spinner.write(shown)
+
+    def _flush(self):
+        if self.buffer:
+            line, self.buffer = self.buffer, ""
+            self._line(line)
+
+    def stream_end(self):
+        self._flush()
+        shown = self.shown and not self.held
+        self.spinner.stop()
+        self._reset_stream()
+        return shown
 
     def show(self, event):
         self.idle()
@@ -210,8 +291,9 @@ class TerminalUI:
 
     def _tool(self, event):
         label = LABELS.get(event["name"], event["name"])
-        color = {"ok": "green", "rejected": "yellow", "error": "red"}[event["status"]]
-        note = {"ok": "", "rejected": " (rejected)", "error": " failed"}[event["status"]]
+        color = {"ok": "green", "rejected": "yellow", "blocked": "yellow", "error": "red"}[event["status"]]
+        note = {"ok": "", "rejected": " (rejected)", "blocked": " (repeat blocked)",
+                "error": " failed"}[event["status"]]
         summary = clean(event["summary"]).replace("\n", " ")
         if len(summary) > width() - 24:
             summary = summary[:width() - 27] + "..."

@@ -1,3 +1,6 @@
+import contextlib
+import io
+import json
 import tempfile
 import threading
 import os
@@ -9,6 +12,7 @@ from pathlib import Path
 from app import cli, gitops, monitor, tools, ui
 from app.agent import Session
 from app.llm import LLMClient, LLMError, normalise
+from app.store import SessionStore
 from tests import fake_model
 
 
@@ -84,13 +88,19 @@ class ScriptedUI:
     """Answers approval requests from a list; an exception in the list is raised."""
 
     def __init__(self):
-        self.answers, self.events, self.requests = [], [], []
+        self.answers, self.events, self.requests, self.streamed = [], [], [], []
 
     def thinking(self, label="thinking"):
         pass
 
     def idle(self):
         pass
+
+    def delta(self, kind, text):
+        self.streamed.append((kind, text))
+
+    def stream_end(self):
+        return False
 
     def show(self, event):
         self.events.append(event)
@@ -205,6 +215,107 @@ class DisplayTests(unittest.TestCase):
         shown = ui.box([(command, None)])
         self.assertEqual("".join(line[2:-2].strip() for line in shown.split("\n")[1:-1]).replace(" ", ""),
                          command.replace(" ", ""))
+
+
+class StreamingTests(unittest.TestCase):
+    def setUp(self):
+        super().setUp()
+        server = serve(fake_model.Handler)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        self.client = LLMClient(f"http://127.0.0.1:{server.server_address[1]}/v1", "fake")
+
+    def test_pieces_are_reassembled(self):
+        seen = []
+        text, calls = self.client.chat([{"role": "user", "content": "x"}], tools.SPECS,
+                                       on_delta=lambda kind, part: seen.append(kind))
+        self.assertEqual((text, calls[0]["name"], calls[0]["arguments"]), ("", "list_files", "{}"))
+        self.assertIn("reasoning", seen)
+        self.assertEqual(self.client.history[-1]["prompt_tokens"], 100)
+
+    def test_cut_off_stream_is_an_error(self):
+        class Cut(fake_model.Handler):
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices": [{"delta": {"content": "half"}}]}\n\n')
+
+        server = serve(Cut)
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+        client = LLMClient(f"http://127.0.0.1:{server.server_address[1]}/v1", "fake")
+        with self.assertRaises(LLMError):
+            client.chat([], [], on_delta=lambda *a: None)
+
+    def test_tool_call_text_is_not_shown_live(self):
+        screen = ui.TerminalUI()
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            screen.delta("content", '{"name": "search",\n "arguments": {}}')
+            self.assertFalse(screen.stream_end())
+            screen.delta("content", "Hello\nthere")
+            self.assertTrue(screen.stream_end())
+        self.assertNotIn("search", out.getvalue())
+        self.assertIn("there", out.getvalue())
+
+
+class SmartAgentTests(Base):
+    def setUp(self):
+        super().setUp()
+        self.ui = ScriptedUI()
+        self.client = LLMClient("http://127.0.0.1:9/v1", "fake")
+        self.session = Session(self.root, self.client, self.ui)
+
+    def script(self, *replies):
+        replies = list(replies)
+        self.client.chat = lambda *a, **k: replies.pop(0) if replies else ("done", [])
+
+    def command(self, text):
+        return "", [{"id": os.urandom(4).hex(), "name": "run_command",
+                     "arguments": json.dumps({"command": text})}]
+
+    def test_rejected_call_is_not_asked_again(self):
+        self.script(*[self.command("echo hi")] * 6)
+        self.ui.answers = [False]
+        self.session.send("go")
+        self.assertEqual(len(self.ui.requests), 1)
+        self.assertIn("repeating", self.ui.events[-1]["text"])
+
+    def test_failed_command_is_not_rerun_unchanged(self):
+        self.script(self.command("exit 3"), self.command("exit 3"))
+        self.ui.answers = [True]
+        self.session.send("go")
+        self.assertEqual(len(self.ui.requests), 1)
+        self.session.send("again")  # a new request from the user may retry
+        self.assertEqual(self.session.rejected, set())
+
+    def test_mentions_and_instructions(self):
+        (self.root / "AGENTS.md").write_text("Always use tabs.")
+        (self.root / "a.py").write_text("x = 1\n")
+        self.script()
+        self.session.send("explain @a.py, and @Override and @../secret.txt")
+        self.assertIn("Always use tabs.", self.session.messages[0]["content"])
+        sent = self.session.messages[1]["content"]
+        self.assertIn("x = 1", sent)
+        notes = [e["text"] for e in self.ui.events if e["kind"] == "info"]
+        self.assertEqual(len(notes), 2)  # attached a.py, refused ../secret.txt
+
+    def test_saved_session_can_be_resumed_and_undone(self):
+        with tempfile.TemporaryDirectory() as home:
+            store = SessionStore(home, self.root)
+            first = Session(self.root, self.client, self.ui, store)
+            self.script(("", [{"id": "w", "name": "write_file",
+                               "arguments": json.dumps({"path": "n.txt", "content": "new\r\n"})}]))
+            self.ui.answers = [True]
+            first.send("make a file")
+            second = Session(self.root, self.client, self.ui, store)
+            self.assertEqual([s["id"] for s in store.list()], [first.id])
+            second.load(first.id)
+            self.assertEqual((second.prompts, second.touched()), (["make a file"], ["n.txt"]))
+            second.undo()
+            self.assertFalse((self.root / "n.txt").exists())
+            self.assertEqual(store.load(first.id)["turns"], [])
 
 
 class TerminalTests(unittest.TestCase):
