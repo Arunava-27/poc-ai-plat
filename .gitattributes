@@ -1,0 +1,2 @@
+*.cmd text eol=crlf
+poc-agent text eol=lf
