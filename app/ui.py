@@ -236,7 +236,11 @@ class TerminalUI:
                 return True
         else:
             print("\n" + style(SYM["dot"], "yellow") + " " + style("The agent wants to run a command", "bold"))
-            print(box([(line, None) for line in request["command"].split("\n")], "yellow"))
+            lines = [(line, None) for line in request["command"].split("\n")]
+            if request.get("input"):  # part of what is being approved, so it must be shown
+                lines.append(("with this typed into it:", "dim"))
+                lines += [("  " + line, "cyan") for line in request["input"].rstrip("\n").split("\n")]
+            print(box(lines, "yellow"))
             answer = ask(style("Run it?  [y] yes  [N] no: ", "bold"))
         return answer in ("y", "yes")
 

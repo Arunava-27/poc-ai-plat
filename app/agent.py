@@ -14,6 +14,7 @@ Prefer edit_file for small changes and write_file for new files.
 Make the changes with tools instead of pasting code into your answer.
 The user approves edits and commands; if one is rejected, do not repeat it unchanged.
 Do not commit with git; the user does that.
+A command succeeded only if its exit code is 0 and the output shows what you expected. Report failures honestly.
 When the task is done, reply with a short summary and no tool call."""
 
 
@@ -30,6 +31,8 @@ class Session:
         self.ui = ui
         shell = "cmd.exe" if platform.system() == "Windows" else "/bin/sh"
         system = f"{SYSTEM_PROMPT}\nThe computer runs {platform.system()}; run_command uses {shell}."
+        if shell == "cmd.exe":
+            system += " Use Windows commands only: there is no printf, true, ls, cat or grep."
         self.messages = [{"role": "system", "content": system}]
         self.auto_accept = False
         self.turns = []  # one {path: [before, after]} dict per turn that edited files
@@ -108,11 +111,12 @@ class Session:
                 return f"Saved {path}."
             if name == "run_command":
                 command = str(args["command"])
-                if not self.ui.approve({"type": "command", "command": command}):
+                typed = str(args.get("input") or "")
+                if not self.ui.approve({"type": "command", "command": command, "input": typed}):
                     self.emit("tool", name=name, summary=command, status="rejected", detail="")
                     return "The user rejected this command. It was not run."
                 self.ui.thinking("running command")
-                result = self.ws.run_command(command)
+                result = self.ws.run_command(command, input=typed)
                 self.emit("tool", name=name, summary=command, status="ok", detail=result)
                 return result
             if name == "list_files":

@@ -52,6 +52,16 @@ class WorkspaceTests(Base):
         command = f'"{sys.executable}" -c "import time; time.sleep(5)"'
         self.assertIn("timed out", tools.Workspace(self.root).run_command(command, timeout=1))
 
+    def test_command_input_and_line_endings(self):
+        code = "import sys; sys.stdout.buffer.write(('got ' + ' '.join(sys.stdin.read().split()) + '\\r\\nend').encode())"
+        result = tools.Workspace(self.root).run_command(f'"{sys.executable}" -c "{code}"', input="17\n-1")
+        self.assertEqual(result, "exit code 0\ngot 17 -1\nend")
+
+    def test_slow_command_with_input(self):
+        code = "import time; time.sleep(1.5); print(input())"
+        result = tools.Workspace(self.root).run_command(f'"{sys.executable}" -c "{code}"', input="hi")
+        self.assertEqual(result, "exit code 0\nhi\n")
+
     def test_windows_line_endings_are_kept(self):
         ws = tools.Workspace(self.root)
         (self.root / "a.txt").write_bytes(b"one\r\ntwo\r\n")

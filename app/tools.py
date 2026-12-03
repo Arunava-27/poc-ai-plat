@@ -24,6 +24,11 @@ def clip(text, limit=MAX_OUTPUT):
     return text[:limit] + f"\n... [truncated, {len(text) - limit} more characters]"
 
 
+def readable(output):
+    """Command output as text, with Windows line endings and progress-bar returns made plain."""
+    return clip(output.decode(errors="replace").replace("\r\n", "\n").replace("\r", "\n"))
+
+
 def kill_tree(proc):
     """Kill a command together with everything it started."""
     if os.name == "nt":
@@ -57,8 +62,9 @@ SPECS = [
           {"path": _str, "content": _str}, ["path", "content"]),
     _spec("edit_file", "Replace old_text with new_text in a file. old_text must match exactly once.",
           {"path": _str, "old_text": _str, "new_text": _str}, ["path", "old_text", "new_text"]),
-    _spec("run_command", "Run a shell command in the project folder (tests, builds, etc).",
-          {"command": _str}, ["command"]),
+    _spec("run_command", "Run a one-line shell command in the project folder (tests, builds, etc). "
+          "Nobody can type into it: if the program reads from the keyboard, give all of that text in input.",
+          {"command": _str, "input": _str}, ["command"]),
 ]
 
 EDIT_TOOLS = {"write_file", "edit_file"}
@@ -175,28 +181,35 @@ class Workspace:
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_bytes(after.encode("utf-8"))
 
-    def run_command(self, command, timeout=120):
+    def run_command(self, command, timeout=120, input=""):
+        if os.name == "nt" and "\n" in command.strip():
+            # cmd.exe silently runs only the first line and can still report success
+            raise ToolError("Commands must be a single line. Use the input argument for keyboard input.")
+        if input and not input.endswith("\n"):
+            input += "\n"
+        data = input.encode("utf-8") if input else None
         proc = subprocess.Popen(
-            command, shell=True, cwd=self.root, stdin=subprocess.DEVNULL,
+            command, shell=True, cwd=self.root, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
         )
         deadline = time.monotonic() + timeout
         try:
             while True:
                 try:  # short waits, so that Ctrl+C is noticed on Windows too
-                    output, _ = proc.communicate(timeout=0.5)
+                    output, _ = proc.communicate(data, timeout=0.5)
                     break
                 except subprocess.TimeoutExpired:
+                    data = None  # already handed over; it must not be passed twice
                     if time.monotonic() >= deadline:
                         kill_tree(proc)
                         output, _ = proc.communicate()
-                        return f"Command timed out after {timeout}s.\n" + clip(output.decode(errors="replace"))
+                        return f"Command timed out after {timeout}s.\n" + readable(output)
         except KeyboardInterrupt:
             # on Linux the command has its own process group, so Ctrl+C does not reach it by itself
             kill_tree(proc)
             proc.communicate()
             raise
-        return f"exit code {proc.returncode}\n" + clip(output.decode(errors="replace"))
+        return f"exit code {proc.returncode}\n" + readable(output)
 
 
 def diff_text(path, before, after):
