@@ -2,9 +2,10 @@
 import json
 import platform
 import re
+import time
 import urllib.parse
 
-from . import project, tools, web
+from . import contracts, project, tasklog, tools, web
 from .llm import LLMError
 from .permissions import Permissions, families, no_grants, runs_any_code
 from .settings import ProjectSettings
@@ -24,6 +25,8 @@ AUTOCOMPACT = 80  # percent of memory used at which the conversation is summaris
 CONTEXT = 16384  # tokens the model server keeps
 CHARS_PER_TOKEN = 3.5  # rough, for text added since the server last counted
 MODES = ("ask", "auto", "plan")
+DECISIONS = {True: "approved", "s": "approved for the session", "a": "approved always",
+             "e": "approved always, exact"}
 
 PLAN_REQUEST = """
 
@@ -54,12 +57,13 @@ class Session:
     Ctrl+C (KeyboardInterrupt) anywhere inside a turn stops that turn.
     """
 
-    def __init__(self, root, client, ui, store=None, settings=None):
+    def __init__(self, root, client, ui, store=None, settings=None, log=None):
         self.ws = tools.Workspace(root)
         self.client = client
         self.ui = ui
         self.store = store
         self.settings = settings or ProjectSettings()
+        self.log = log or tasklog.TaskLog()
         self.project = project.ProjectConfig(self.ws.root)
         self.ws.denies = lambda kind, path: self.permissions.denies_path(kind, path)
         self.unreviewed = False  # an edit was applied during this turn without the user seeing it first
@@ -237,22 +241,29 @@ class Session:
         self.compacted = False
         self.unreviewed = False
         self.reload_project()
+        history = getattr(self.client, "history", [])
+        first, began, outcome = len(history), time.monotonic(), "unfinished"
+        self.log.start(prompt, self.mode, getattr(self.client, "model", ""))
         try:
             if self.should_compact():
                 self.compact()
             self.prompts.append(prompt)
-            if work(edits) and edits:
-                self._verify(edits)
+            if work(edits):
+                outcome = self._verify(edits) if edits else "finished"
         except KeyboardInterrupt:
+            outcome = "stopped"
             self._close_open_calls()
             self.emit("info", text="Stopped.")
         except LLMError as e:
+            outcome = "model error"
             self._close_open_calls()
             self.emit("error", text=str(e))
         except Exception as e:  # keep the session usable whatever happens
+            outcome = "crashed"
             self._close_open_calls()
             self.emit("error", text=f"Agent crashed: {e!r}")
         finally:
+            self.log.end(outcome, len(history) - first, time.monotonic() - began)
             self.ui.idle()
             self.save()
 
@@ -314,10 +325,12 @@ class Session:
                 if call["name"] == "propose_plan" and not steps:
                     steps, proposal = plan_steps(call["arguments"]), call
                     if not steps:
+                        self.log.step(tasklog.Step(call["name"], status="invalid", detail="no list of steps"))
                         self._answer(call, "Error: give the steps as a list of short texts.")
                 elif call["name"] in tools.READ_TOOLS or call["name"] == "fetch_page":
                     self._answer(call, self._run(call, {}))
                 else:
+                    self.log.step(tasklog.Step(call["name"], status="blocked", detail="not while planning"))
                     self._answer(call, "Not run. Nothing may change while planning; call propose_plan.")
             if not calls:
                 steps = numbered_lines(text)  # some models write the plan as text
@@ -327,6 +340,10 @@ class Session:
             if not steps:
                 continue
             verdict = self.ui.review_plan(steps)
+            self.log.step(tasklog.Step("propose_plan", f"{len(steps)} steps",
+                                       "approved" if verdict is True else "rejected",
+                                       "ok" if verdict is True else "rejected",
+                                       "" if isinstance(verdict, bool) else "changes asked for"))
             if verdict is True or verdict is False:
                 note = "The user approved the plan." if verdict else "The user cancelled the plan."
             else:
@@ -345,9 +362,22 @@ class Session:
 
     def run_check(self, requested=False):
         """Run the project's check command. Returns its result, or None if it was not run."""
+        step, began = tasklog.Step("check"), time.monotonic()
+        try:
+            return self._check(requested, step)
+        except KeyboardInterrupt:
+            step.status = "stopped"
+            raise
+        finally:
+            step.seconds = round(time.monotonic() - began, 1)
+            self.log.step(step)
+
+    def _check(self, requested, step):
         command, source = self.check()
+        step.target = command
         rule = self.permissions.denies_command(command)
         if rule:
+            step.decision, step.status, step.detail = "denied by rule", "denied", rule
             self.emit("error", text=f"The check was not run: a permission rule denies it ({rule}).")
             return None
         untrusted = source == project.NAME and command != self.settings.trusted
@@ -358,17 +388,21 @@ class Session:
             note = "The check command. Asking because edits were accepted without review."
         if note:
             if not self.ui.approve({"type": "command", "command": command, "input": "", "note": note}):
+                step.decision, step.status = "rejected", "rejected"
                 self.emit("info", text="Check skipped.")
                 return None
+            step.decision = "approved"
             if untrusted:
                 self.trust(command)
         self.ui.thinking("running check")
         try:
             result = self.ws.run_command(command, timeout=300)
         except (tools.ToolError, OSError) as e:
+            step.status, step.detail = "error", str(e)
             self.emit("error", text=f"Could not run the check: {e}")
             return None
         passed = result.startswith("exit code 0\n")
+        step.status, step.detail = "ok" if passed else "failed", result.split("\n", 1)[0]
         self.emit("tool", name="check", summary=command, status="ok" if passed else "error", detail=result)
         return result
 
@@ -380,25 +414,28 @@ class Session:
             self.emit("error", text=f"Could not remember that approval: {e}")
 
     def _verify(self, edits):
-        """After edits, run the check and send failures back to the model to repair."""
+        """After edits, run the check and send failures back to the model to repair.
+        Returns how the task ended."""
         self.reload_project()  # the turn may have changed the file
         command = self.check()[0]
         if not command:
-            return
+            return "finished"
         for attempt in range(MAX_FIXES + 1):
             result = self.run_check()
-            if result is None or result.startswith("exit code 0\n"):
-                return
+            if result is None:
+                return "check not run"
+            if result.startswith("exit code 0\n"):
+                return "finished"
             if attempt == MAX_FIXES:
                 self.emit("error", text=f"The check still fails after {MAX_FIXES} attempts to fix it.")
-                return
+                return "check failed"
             before = {path: change[1] for path, change in edits.items()}
             self.blocked = 0
             self._say(f"Automatic check: `{command}` failed after your changes:\n"
                       f"{tools.clip(result, 3000)}\nFind the cause and fix it with the tools.")
             if not self._loop(edits) or before == {path: change[1] for path, change in edits.items()}:
                 self.emit("info", text="No file was changed, so the check was not repeated.")
-                return
+                return "check failed"
 
     def compact(self, carry=""):
         """Replace the conversation with a summary written by the model. True if it did.
@@ -437,7 +474,7 @@ class Session:
         """Characters of conversation, not counting the system prompt."""
         return sum(len(json.dumps(m)) for m in self.messages[1:])
 
-    def _blocked(self, name, summary, key):
+    def _blocked(self, name, summary, key, step):
         """Refuse a call that was already rejected, or a command that already failed unchanged."""
         if key in self.rejected:
             reason = "The user already rejected exactly this. Do something different, or ask the user."
@@ -446,6 +483,7 @@ class Session:
         else:
             return None
         self.blocked += 1
+        step.status, step.detail = "blocked", reason
         self.emit("tool", name=name, summary=summary, status="blocked", detail="")
         return "Not run. " + reason
 
@@ -457,20 +495,44 @@ class Session:
             self.messages.append({"role": "tool", "tool_call_id": call_id, "content": "Cancelled by user."})
 
     def _run(self, call, edits):
-        name = call["name"]
+        """Carry out one tool call and note in the task log what became of it."""
+        step, began = tasklog.Step(call["name"]), time.monotonic()
         try:
-            args = json.loads(call["arguments"] or "{}")
-            if not isinstance(args, dict):
-                raise ValueError
-        except ValueError:
-            return self._failed(name, "Arguments were not a valid JSON object.")
+            try:
+                request = contracts.parse(call["name"], call["arguments"])
+            except contracts.ContractError as e:
+                return self._invalid(call, str(e), step)
+            return self._dispatch(request, edits, step)
+        except KeyboardInterrupt:
+            step.status = "stopped"
+            raise
+        except Exception:
+            step.status = "error"
+            raise
+        finally:
+            step.seconds = round(time.monotonic() - began, 1)
+            self.log.step(step)
+
+    def _invalid(self, call, problem, step):
+        """The call does not fit its contract: nothing is done, and the model is told why."""
+        key = ("invalid", call["name"], call["arguments"])
+        repeated = key in self.failed
+        self.failed.add(key)
+        self.blocked += repeated
+        step.status, step.detail = "invalid", problem
+        self.emit("tool", name=call["name"], summary=problem, status="error", detail="")
+        return "Error: " + problem + (" You already sent exactly this call." if repeated else "")
+
+    def _dispatch(self, request, edits, step):
+        name = request.name
         try:
-            if name in tools.EDIT_TOOLS:
-                full, before, after = self.ws.plan_edit(name, args)
-                path = self.ws.rel(full)
+            if isinstance(request, (contracts.WriteFile, contracts.EditFile)):
+                step.target = request.path
+                full, before, after = self.ws.plan_edit(name, vars(request))
+                path = step.target = self.ws.rel(full)
                 diff = tools.diff_text(path, before, after)
                 key = ("edit", path, after)
-                refusal = self._blocked(name, path, key)
+                refusal = self._blocked(name, path, key, step)
                 if refusal:
                     return refusal
                 # auto_accept is checked first so that the diff is still shown when it is on
@@ -478,12 +540,13 @@ class Session:
                 unasked = (self.auto_accept or self.permissions.allows_edit(path)) and not (self.web_read or own)
                 if unasked:
                     self.unreviewed = True
+                    step.decision = "auto-accept" if self.auto_accept else "allowed earlier"
                     self.emit("diff", path=path, diff=diff)
                 else:
                     grants = [] if own or self.web_read else self._edit_grants(path)
-                    request = {"type": "edit", "path": path, "diff": diff, "web": self.web_read,
-                               "settings": own}
-                    if not self._permit(request, grants):
+                    asking = {"type": "edit", "path": path, "diff": diff, "web": self.web_read,
+                              "settings": own}
+                    if not self._permit(asking, grants, step):
                         self.rejected.add(key)
                         self.emit("tool", name=name, summary=path, status="rejected", detail="")
                         return "The user rejected this edit. Nothing was written."
@@ -494,66 +557,78 @@ class Session:
                 self.failed.clear()
                 self.emit("tool", name=name, summary=path, status="ok", detail="")
                 return f"Saved {path}."
-            if name == "run_command":
-                command = str(args["command"])
-                typed = str(args.get("input") or "")
+            if isinstance(request, contracts.RunCommand):
+                command, typed = request.command, request.input
+                step.target = command
                 key = ("command", command.strip(), typed.strip())
-                refusal = self._blocked(name, command, key)
+                refusal = self._blocked(name, command, key, step)
                 if refusal:
                     return refusal
                 rule = self.permissions.denies_command(command)
                 if rule:
                     self.rejected.add(key)
+                    step.decision, step.status, step.detail = "denied by rule", "denied", rule
                     self.emit("tool", name=name, summary=command, status="denied", detail=f"rule: {rule}")
                     return f"Not run: a permission rule denies it ({rule}). Do not try to get around it."
                 trusting = not (self.auto_accept or self.web_read or self.unreviewed)
                 if trusting and self.permissions.allows_command(command, typed):
+                    step.decision = "allowed earlier"
                     self.emit("info", text="Allowed by your permissions, so it runs without asking.")
                 else:
-                    request = {"type": "command", "command": command, "input": typed, "web": self.web_read,
-                               "unreviewed": not trusting and not self.web_read}
-                    if not self._permit(request, self._command_grants(command, typed) if trusting else []):
+                    asking = {"type": "command", "command": command, "input": typed, "web": self.web_read,
+                              "unreviewed": not trusting and not self.web_read}
+                    if not self._permit(asking, self._command_grants(command, typed) if trusting else [], step):
                         self.rejected.add(key)
                         self.emit("tool", name=name, summary=command, status="rejected", detail="")
                         return "The user rejected this command. It was not run."
                 self.ui.thinking("running command")
                 result = self.ws.run_command(command, input=typed)
+                step.detail = result.split("\n", 1)[0]
                 if not result.startswith("exit code 0\n"):
+                    step.status = "failed"
                     self.failed.add(key)
                 self.emit("tool", name=name, summary=command, status="ok", detail=result)
                 return result
-            if name == "fetch_page":
-                return self._fetch_page(str(args["url"]), int(args.get("start_char") or 0))
-            if name == "list_files":
-                summary = args.get("path") or "."
-                result = self.ws.list_files(summary)
-            elif name == "read_file":
-                summary = args["path"]
-                result = self.ws.read_file(summary, args.get("start_line", 1))
-            elif name == "search":
-                summary = args["query"]
-                result = self.ws.search(summary)
+            if isinstance(request, contracts.FetchPage):
+                step.target = request.url
+                if not self.project.values.get("web", True):
+                    step.decision, step.status = "denied by rule", "denied"
+                    self.emit("tool", name=name, summary=request.url, status="denied",
+                              detail="web is off in this project")
+                    return "Not fetched: web pages are turned off in this project."
+                return self._fetch_page(request.url, request.start_char, step)
+            if isinstance(request, contracts.ListFiles):
+                summary = step.target = request.path
+                result = self.ws.list_files(request.path)
+            elif isinstance(request, contracts.ReadFile):
+                summary = step.target = request.path
+                result = self.ws.read_file(request.path, request.start_line)
+            elif isinstance(request, contracts.Search):
+                summary = step.target = request.query
+                result = self.ws.search(request.query)
             else:
-                return self._failed(name, f"Unknown tool: {name}")
+                return self._failed(name, f"{name} is only available while planning.", step)
             self.emit("tool", name=name, summary=summary, status="ok", detail="")
             return result
-        except KeyError as e:
-            return self._failed(name, f"Missing argument: {e.args[0]}")
-        except (tools.ToolError, OSError, ValueError, TypeError) as e:
-            return self._failed(name, str(e))
+        except (tools.ToolError, OSError, ValueError) as e:
+            return self._failed(name, str(e), step)
 
-    def _permit(self, request, grants):
+    def _permit(self, request, grants, step):
         """Ask the user. grants are the ways of not being asked again: (key, label, apply)."""
         request["grants"] = [(key, label) for key, label, _ in grants]
         answer = self.ui.approve(request)
+        step.decision, step.status = "rejected", "rejected"
         for key, label, apply in grants:
             if answer == key:
+                step.decision, step.status = DECISIONS[key], "ok"
                 try:
                     apply()
                     self.emit("info", text=f"Noted: {label}. /permissions lists and removes what you allowed.")
                 except (OSError, ValueError) as e:
                     self.emit("error", text=f"Allowed this once, but could not remember it: {e}")
                 return True
+        if answer is True:
+            step.decision, step.status = DECISIONS[True], "ok"
         return answer is True
 
     def _command_grants(self, command, typed):
@@ -597,23 +672,26 @@ class Session:
                 ("a", f"Always allow pages from {host} in this project",
                  lambda: self.permissions.add("allow", "web", host))]
 
-    def _fetch_page(self, address, start):
+    def _fetch_page(self, address, start, step):
         try:
-            url = web.tidy_url(address)
+            url = step.target = web.tidy_url(address)
         except web.FetchError as e:
-            return self._failed("fetch_page", str(e))
+            return self._failed("fetch_page", str(e), step)
         if url not in self.pages:  # reading further into a page already fetched sends nothing
             key = ("fetch", url)
-            refusal = self._blocked("fetch_page", url, key)
+            refusal = self._blocked("fetch_page", url, key, step)
             if refusal:
                 return refusal
             rule = self.permissions.denies_url(url)
             if rule:
                 self.rejected.add(key)
+                step.decision, step.status, step.detail = "denied by rule", "denied", rule
                 self.emit("tool", name="fetch_page", summary=url, status="denied", detail=f"rule: {rule}")
                 return f"Not fetched: a permission rule denies that site ({rule})."
-            allowed = self.permissions.allows_url(url) or self._permit(
-                {"type": "fetch", "url": url}, self._web_grants(url))
+            if self.permissions.allows_url(url):
+                step.decision, allowed = "allowed earlier", True
+            else:
+                allowed = self._permit({"type": "fetch", "url": url}, self._web_grants(url), step)
             if not allowed:
                 self.rejected.add(key)
                 self.emit("tool", name="fetch_page", summary=url, status="rejected", detail="")
@@ -622,7 +700,7 @@ class Session:
                 self._download(url)
             except web.FetchError as e:
                 self.failed.add(key)
-                return self._failed("fetch_page", str(e))
+                return self._failed("fetch_page", str(e), step)
         text = self.pages[url]
         start = max(0, min(start, len(text)))
         part = text[start:start + PAGE_PART]
@@ -664,7 +742,8 @@ class Session:
         self.prompts.append("/fetch " + url)
         self.save()
 
-    def _failed(self, name, message):
+    def _failed(self, name, message, step):
+        step.status, step.detail = "error", message
         self.emit("tool", name=name, summary=message, status="error", detail="")
         return "Error: " + message
 

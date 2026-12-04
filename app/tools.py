@@ -9,6 +9,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import contracts
+
 MAX_OUTPUT = 8000
 MAX_FILE = 400_000
 SKIP_DIRS = {".git", "node_modules", "__pycache__", ".venv", "venv", "dist", "build"}
@@ -53,40 +55,16 @@ def is_git_dir(part):
     return part.split(":")[0].rstrip(". ").lower() in (".git", "git~1")
 
 
-def _spec(name, description, props, required):
-    return {"type": "function", "function": {
-        "name": name, "description": description,
-        "parameters": {"type": "object", "properties": props, "required": required},
-    }}
-
-
-_str = {"type": "string"}
-_int = {"type": "integer"}
-
-SPECS = [
-    _spec("list_files", "List files in the project, or in a sub-directory.", {"path": _str}, []),
-    _spec("read_file", "Read a text file. Use start_line to page through long files.",
-          {"path": _str, "start_line": _int}, ["path"]),
-    _spec("search", "Find lines containing a text (case-insensitive) in project files.",
-          {"query": _str}, ["query"]),
-    _spec("write_file", "Create a file, or overwrite it with the complete new content.",
-          {"path": _str, "content": _str}, ["path", "content"]),
-    _spec("edit_file", "Replace old_text with new_text in a file. old_text must match exactly once.",
-          {"path": _str, "old_text": _str, "new_text": _str}, ["path", "old_text", "new_text"]),
-    _spec("run_command", "Run a one-line shell command in the project folder (tests, builds, etc). "
-          "Nobody can type into it: if the program reads from the keyboard, give all of that text in input.",
-          {"command": _str, "input": _str}, ["command"]),
-    _spec("fetch_page", "Read one public web page as text. The user approves each address. "
-          "Use start_char to read further into a long page.", {"url": _str, "start_char": _int}, ["url"]),
-]
+SPECS = [contracts.spec(c) for c in (
+    contracts.ListFiles, contracts.ReadFile, contracts.Search, contracts.WriteFile, contracts.EditFile,
+    contracts.RunCommand, contracts.FetchPage)]
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 READ_TOOLS = {"list_files", "read_file", "search"}
 
 # offered instead of the tools that change things while the agent is planning
 PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS | {"fetch_page"}] + [
-    _spec("propose_plan", "Show the user your plan: 2 to 8 short steps, in order.",
-          {"steps": {"type": "array", "items": _str}}, ["steps"])]
+    contracts.spec(contracts.ProposePlan)]
 
 
 class Workspace:

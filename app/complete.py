@@ -36,6 +36,7 @@ COMMANDS = [
     ("/resume", "[n]", "continue a saved conversation (default: the latest)", True),
     ("/doctor", "", "check the model server, git and settings", True),
     ("/requests", "[n]", "recent model requests: time, duration, tokens, errors", True),
+    ("/tasks", "[n]", "what each task did: tool calls, approvals and results", True),
     ("/help", "", "list the commands and keys", True),
     ("/exit", "", "quit", True),
 ]

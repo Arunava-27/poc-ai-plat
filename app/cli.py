@@ -11,13 +11,13 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops, project, tunnel
+from . import editor, gitops, project, tasklog, tunnel
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from .llm import LLMClient, LLMError
 from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
-from .store import SessionStore
+from .store import SessionStore, project_key
 from .tools import bash_override, clip
 from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, read_prompt, width
 from .usage import bar, count, describe, read_log, since, totals
@@ -57,6 +57,7 @@ THINKING = ("on", "hidden", "off")
 LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
 SESSIONS_PATH = Path.home() / ".poc-agent" / "sessions"
 PROJECTS_PATH = Path.home() / ".poc-agent" / "projects"
+TASKS_PATH = Path.home() / ".poc-agent" / "tasks"
 CONFIG_PATH = Path.home() / ".poc-agent" / "config.json"
 HISTORY_PATH = Path.home() / ".poc-agent" / "history.json"
 HISTORY_KEPT = 200
@@ -440,6 +441,8 @@ def command(session, line):
         resume(session, int(rest) if rest.isdigit() else None)
     elif name == "/doctor":
         doctor(session)
+    elif name == "/tasks":
+        show_tasks(session.log, int(rest) if rest.isdigit() else None)
     elif name == "/requests":
         show_requests(int(rest) if rest.isdigit() else 10)
     elif name == "/init":
@@ -519,6 +522,43 @@ def doctor(session):
     except OSError:
         report(False, "git is not installed or not on PATH")
     print(paint(f"    request log: {LOG_PATH}", "dim"))
+
+
+OUTCOME_COLORS = {"finished": "green", "check failed": "red", "model error": "red", "crashed": "red"}
+STEP_COLORS = {"ok": "green", "invalid": "red", "error": "red", "failed": "red"}
+
+
+def show_tasks(log, number=None):
+    """The recent tasks in this folder, or everything one of them did. 1 is the latest."""
+    tasks = log.tasks()
+    if log.problem:
+        print(paint(f"The task log could not be written: {log.problem}", "red"))
+    if not tasks:
+        print("No tasks logged yet for this folder.")
+    elif number is None:
+        for index, task in reversed(list(enumerate(tasks[:10], 1))):
+            outcome = task.outcome or "interrupted"
+            print(f"  {index:>2}  {clean(task.time[:16])}  "
+                  + paint(f"{outcome:<15}", OUTCOME_COLORS.get(outcome, "yellow"))
+                  + clean(tasklog.short(task.request, max(20, width() - 40))))
+            print(paint(f"      {tasklog.counts(task.steps)}", "dim"))
+        print(paint("  /tasks <n> shows each step", "dim"))
+    elif not 1 <= number <= len(tasks):
+        print("No such task. See /tasks.")
+    else:
+        task = tasks[number - 1]
+        print(f"  {clean(task.request)}")
+        print(paint(f"  {clean(task.time)}  {clean(task.model)}  mode {clean(task.mode)}  "
+                    f"{task.outcome or 'interrupted'}  {task.requests} model request(s)  {task.seconds:.0f}s",
+                    "dim"))
+        for step in task.steps:
+            print(f"  {clean(step.tool):<12} " + paint(f"{clean(step.status):<8}", STEP_COLORS.get(step.status, "yellow"))
+                  + f" {clean(tasklog.short(step.target, max(20, width() - 26)))}")
+            notes = [step.decision if step.decision != "not needed" else "", step.detail]
+            if any(notes):
+                print(paint("  " + " " * 22 + clean(f" {SYM['sep']} ".join(n for n in notes if n)), "dim"))
+        if not task.steps:
+            print(paint("  no tools were used", "dim"))
 
 
 def show_requests(count):
@@ -711,7 +751,8 @@ def converse(args, root, model, client, link):
     """Set up the session and handle input until the user leaves."""
     ui = TerminalUI()
     session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()),
-                                   ProjectSettings(PROJECTS_PATH, root.resolve()))
+                                   ProjectSettings(PROJECTS_PATH, root.resolve()),
+                                   tasklog.TaskLog(TASKS_PATH / f"{project_key(root.resolve())}.jsonl"))
     session.context = args.context
     session.budget = int(args.context * 2.2)  # characters of history that fit beside a reply
     shared = session.project.values

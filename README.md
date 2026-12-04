@@ -181,9 +181,29 @@ the agent.
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
 | `/doctor` | Check the model server and git, and send a test request |
 | `/requests [n]` | Recent model requests: duration, tokens, errors |
+| `/tasks [n]` | What each task did: tool calls, approvals and results (see below) |
 | `/exit` | Quit |
 
 The agent never commits on its own.
+
+### Tool contracts
+
+Each tool has a typed contract in `app/contracts.py`, and the description the model is shown is
+generated from it. A call that does not fit (a missing or unknown argument, a list where text is
+expected) does nothing: the model is told what is wrong so that it can correct it. The one
+conversion made is a whole number written as text, such as `"40"`.
+
+### Task log
+
+`/tasks` lists the recent requests in this folder and how each ended: `finished`, `check failed`,
+`check not run`, `unfinished`, `stopped`, `model error` or `crashed`. `finished` means the model
+completed its work, and the check passed if one ran; without a check, nothing proves the result.
+`/tasks 1` shows every step of the latest one: the tool, its target, who allowed it, how it ended
+and the exit code or error.
+
+The log is kept in `~/.poc-agent/tasks/`, outside your project. It records your request (the first
+200 characters), paths, commands, addresses and search texts, but no file contents, keyboard input
+or command output. A secret typed into a request or a command would be in it.
 
 ### Plan mode
 

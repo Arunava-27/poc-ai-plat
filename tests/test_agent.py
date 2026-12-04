@@ -16,7 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import bench, cli, complete, editor, gitops, keys, monitor, project, tools, tunnel, ui, usage, web
+from app import (bench, cli, complete, contracts, editor, gitops, keys, monitor, project, tasklog, tools,
+                 tunnel, ui, usage, web)
 from app.agent import Session, numbered_lines, plan_steps
 from app.permissions import Permissions, families, runs_any_code
 from app.llm import LLMClient, LLMError, normalise
@@ -288,6 +289,132 @@ class Scripted(Base):
     def command(self, text):
         return "", [{"id": os.urandom(4).hex(), "name": "run_command",
                      "arguments": json.dumps({"command": text})}]
+
+
+class ContractTests(unittest.TestCase):
+    def parse(self, name, **args):
+        return contracts.parse(name, json.dumps(args))
+
+    def test_good_calls_become_objects(self):
+        self.assertEqual(self.parse("read_file", path="a.py"), contracts.ReadFile("a.py", 1))
+        self.assertEqual(self.parse("read_file", path="a.py", start_line="40").start_line, 40)
+        self.assertEqual(self.parse("list_files", path="").path, ".")
+        self.assertEqual(self.parse("run_command", command="ls", input=None).input, "")
+        self.assertEqual(self.parse("write_file", path="a", content="").content, "")
+        self.assertEqual(contracts.parse("list_files", ""), contracts.ListFiles("."))
+
+    def test_bad_calls_say_what_is_wrong(self):
+        bad = [("run_command", '{"command": ["rm", "x"]}', "command must be text"),
+               ("run_command", '{"command": "ls", "cwd": "/"}', "no argument cwd"),
+               ("run_command", '{}', "Missing argument: command"),
+               ("run_command", '{"command": ""}', "must not be empty"),
+               ("write_file", '{"path": "a", "content": 5}', "content must be text"),
+               ("read_file", '{"path": "a", "start_line": true}', "whole number"),
+               ("read_file", '{"path": "a", "start_line": 2.5}', "whole number"),
+               ("read_file", '[1]', "JSON object"),
+               ("read_file", '{', "JSON object"),
+               ("delete_all", '{}', "Unknown tool")]
+        for name, arguments, message in bad:
+            with self.assertRaisesRegex(contracts.ContractError, message, msg=arguments):
+                contracts.parse(name, arguments)
+
+    def test_the_model_is_shown_the_contracts(self):
+        offered = {s["function"]["name"] for s in tools.SPECS + tools.PLAN_SPECS}
+        self.assertEqual(offered, set(contracts.CONTRACTS))
+        edit = contracts.spec(contracts.EditFile)["function"]["parameters"]
+        self.assertEqual(edit["required"], ["path", "old_text", "new_text"])
+
+
+def tool_call(name, arguments):
+    return "", [{"id": os.urandom(4).hex(), "name": name, "arguments": arguments}]
+
+
+class TaskLogTests(Scripted):
+    def steps(self):
+        return self.session.log.tasks()[0].steps
+
+    def test_invalid_calls_do_nothing_and_are_logged(self):
+        self.script(tool_call("run_command", '{"command": ["echo", "hi"]}'),
+                    tool_call("run_command", '{"command": "echo hi", "cwd": "/"}'))
+        self.session.send("go")
+        self.assertEqual(self.ui.requests, [])
+        self.assertEqual([s.status for s in self.steps()], ["invalid", "invalid"])
+        answers = [m["content"] for m in self.session.messages if m["role"] == "tool"]
+        self.assertIn("command must be text", answers[0])
+
+    def test_the_same_invalid_call_cannot_go_on_for_ever(self):
+        self.script(*[tool_call("read_file", "{}")] * 20)
+        self.session.send("go")
+        self.assertLess(len(self.steps()), 6)
+        self.assertEqual(self.session.log.tasks()[0].outcome, "unfinished")
+
+    def test_decisions_and_results(self):
+        self.script(tool_call("write_file", '{"path": "a.txt", "content": "SECRET-CONTENT"}'),
+                    self.command("exit 3"), self.command("echo SECRET-INPUT-FREE"),
+                    tool_call("read_file", '{"path": "missing"}'))
+        self.ui.answers = [True, "s", False]
+        self.session.send("do it")
+        task = self.session.log.tasks()[0]
+        self.assertEqual([(s.tool, s.decision, s.status) for s in task.steps],
+                         [("write_file", "approved", "ok"),
+                          ("run_command", "approved for the session", "failed"),
+                          ("run_command", "rejected", "rejected"),
+                          ("read_file", "not needed", "error")])
+        self.assertEqual(task.steps[1].detail, "exit code 3")
+        self.assertEqual((task.request, task.outcome, task.mode), ("do it", "finished", "ask"))
+        self.assertNotIn("SECRET-CONTENT", json.dumps(self.session.log.records()))
+        self.assertEqual(tasklog.counts(task.steps), "4 calls, 1 error, 1 failed, 1 rejected, 3 questions")
+
+    def test_a_failing_check_is_not_reported_as_finished(self):
+        self.session.settings.check = "exit 1"
+        self.script(tool_call("write_file", '{"path": "a.txt", "content": "x"}'))
+        self.ui.answers = [True]
+        self.session.send("go")
+        task = self.session.log.tasks()[0]
+        self.assertEqual(task.outcome, "check failed")
+        self.assertEqual((task.steps[-1].tool, task.steps[-1].status), ("check", "failed"))
+
+    def test_stopping_is_logged(self):
+        self.script(self.command("echo hi"))
+        self.ui.answers = [KeyboardInterrupt()]
+        self.session.send("go")
+        task = self.session.log.tasks()[0]
+        self.assertEqual((task.outcome, task.steps[0].status), ("stopped", "stopped"))
+
+    def test_web_off_is_enforced(self):
+        self.session.project.load = lambda: None
+        self.session.project.values = {"web": False}
+        self.script(tool_call("fetch_page", '{"url": "https://example.com"}'))
+        self.session.send("go")
+        self.assertEqual((self.ui.requests, self.steps()[0].status), ([], "denied"))
+
+    def test_file_log_survives_damage_and_is_shown(self):
+        path = self.root / "tasks" / "log.jsonl"
+        log = tasklog.TaskLog(path)
+        log.start("first\nrequest", "ask", "m")
+        log.step(tasklog.Step("read_file", "a\x1b[2J.py"))
+        log.end("finished", 2, 1.25)
+        with open(path, "a") as f:
+            f.write('not json\n[1]\n{"task": "nobody", "event": "step"}\n')
+        log.start("second", "ask", "m")
+        self.assertEqual([(t.request, t.outcome) for t in tasklog.TaskLog(path).tasks()],
+                         [("second", ""), ("first request", "finished")])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.show_tasks(log)
+            cli.show_tasks(log, 2)
+            cli.show_tasks(log, 9)
+        self.assertIn("read_file", out.getvalue())
+        self.assertIn("interrupted", out.getvalue())
+        self.assertNotIn("\x1b[2J", out.getvalue())
+
+    def test_a_log_that_cannot_be_written_does_not_stop_work(self):
+        (self.root / "blocked").write_text("a file, not a folder")
+        self.session.log = tasklog.TaskLog(self.root / "blocked" / "log.jsonl")
+        self.script(tool_call("list_files", "{}"))
+        self.session.send("go")
+        self.assertEqual(self.session.messages[-1]["content"], "done")
+        self.assertTrue(self.session.log.problem)
 
 
 class SmartAgentTests(Scripted):
