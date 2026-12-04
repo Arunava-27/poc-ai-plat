@@ -6,6 +6,9 @@ import shutil
 import sys
 import threading
 import time
+import unicodedata
+
+from . import keys
 
 try:
     import readline  # line editing and history for input()
@@ -20,7 +23,7 @@ else:
 COLOR = sys.stdout.isatty() and "NO_COLOR" not in os.environ
 STYLES = {"dim": "2", "bold": "1", "red": "31", "green": "32", "yellow": "33", "blue": "34",
           "magenta": "35", "cyan": "36", "accent": "1;38;5;141",
-          "add": "38;5;157;48;5;22", "del": "38;5;217;48;5;52"}
+          "add": "38;5;114", "del": "38;5;210"}
 
 
 def _can_print(text):
@@ -81,7 +84,6 @@ def box(lines, color="dim"):
 def format_diff(diff):
     """A unified diff with line numbers and coloured changes."""
     out, old, new = [], 0, 0
-    size = width() - 2
     for line in diff.rstrip("\n").split("\n"):
         line = clean(line.removesuffix("\r")).replace("\t", "    ")
         hunk = re.match(r"@@ -(\d+)\S* \+(\d+)", line)
@@ -92,16 +94,24 @@ def format_diff(diff):
         elif not (old or new):
             continue  # file header lines; the file name is shown separately
         elif line.startswith("+"):
-            out.append(style(f"  {new:>4} + {line[1:]}".ljust(size), "add"))
+            out.append(style(f"  {new:>4} + {line[1:]}", "add"))
             new += 1
         elif line.startswith("-"):
-            out.append(style(f"  {old:>4} - {line[1:]}".ljust(size), "del"))
+            out.append(style(f"  {old:>4} - {line[1:]}", "del"))
             old += 1
         elif not line.startswith("\\"):
             out.append(style(f"  {new:>4}   ", "dim") + line[1:])
             old += 1
             new += 1
     return "\n".join(out) if out else clean(diff)
+
+
+def count_changes(diff):
+    """Lines added and removed in a unified diff."""
+    lines = diff.split("\n")
+    start = next((i for i, line in enumerate(lines) if line.startswith("@@")), len(lines))
+    body = lines[start:]
+    return sum(line.startswith("+") for line in body), sum(line.startswith("-") for line in body)
 
 
 def format_line(line, code):
@@ -177,19 +187,66 @@ class Spinner:
             sys.stdout.flush()
 
 
+def key_by_key():
+    """True in a real terminal, where keys can be read one at a time."""
+    return sys.stdin.isatty() and sys.stdout.isatty() and COLOR and "POC_PLAIN" not in os.environ
+
+
+def read_answer(source):
+    """One typed line, read and echoed key by key. Esc gives an empty answer."""
+    typed = []
+    while True:
+        key = source.read()
+        if key in ("enter", "newline"):
+            break
+        if key == "esc":
+            typed = []
+            break
+        if key == "ctrl-c":
+            print()
+            raise KeyboardInterrupt
+        if key == "ctrl-d" and not typed:
+            raise EOFError
+        if key in ("backspace", "ctrl-u"):
+            for _ in range(len(typed) if key == "ctrl-u" else min(1, len(typed))):
+                wide = 2 if unicodedata.east_asian_width(typed.pop()) in "WF" else 1
+                sys.stdout.write("\b" * wide + " " * wide + "\b" * wide)
+        elif isinstance(key, tuple):
+            text = "".join(c for c in key[1] if c.isprintable())
+            typed += text
+            sys.stdout.write(text)
+        sys.stdout.flush()
+    print()
+    return "".join(typed)
+
+
 def ask(question, lower=True):
-    if sys.stdin.isatty():  # keys typed while waiting must not approve anything
-        if os.name == "nt":
-            while msvcrt.kbhit():
-                msvcrt.getwch()
-        else:
-            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+    """Ask something. Keys pressed before the question appeared do not count."""
     try:
-        answer = input(question).strip()
-        return answer.lower() if lower else answer
+        answer = None
+        if key_by_key():
+            try:  # the same way the input box reads, rather than relying on the console's line mode
+                with keys.reader() as source:
+                    source.flush()
+                    sys.stdout.write(question)
+                    sys.stdout.flush()
+                    answer = read_answer(source)
+            except OSError:
+                pass
+        if answer is None:
+            keys.repair()
+            if sys.stdin.isatty():
+                if os.name == "nt":
+                    while msvcrt.kbhit():
+                        msvcrt.getwch()
+                else:
+                    termios.tcflush(sys.stdin, termios.TCIFLUSH)
+            answer = input(question)
     except EOFError:
         print()
         return ""
+    answer = answer.strip()
+    return answer.lower() if lower else answer
 
 
 def read_prompt():
@@ -340,7 +397,10 @@ class TerminalUI:
             print("\n" + style(SYM["dot"], "blue") + " " + style("Proposed change  ", "bold")
                   + clean(request["path"]))
             print(format_diff(request["diff"]))
-            answer = ask(style("Apply?  [y] yes  [N] no  [a] yes to all edits: ", "bold"))
+            added, removed = count_changes(request["diff"])
+            # repeated here because a long diff pushes the heading off the screen
+            print("\n" + paint(f"{request['path']}  +{added} -{removed}", "dim"))
+            answer = ask(style("Apply?  [y] yes  [N] no  [a] yes to all edits (then Enter): ", "bold"))
             if answer == "a":
                 self.session.auto_accept = True
                 return True

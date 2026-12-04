@@ -19,7 +19,7 @@ from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore
 from .tools import bash_override, clip
-from .ui import COLOR, SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt, width
+from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, read_prompt, width
 from .usage import bar, count, describe, read_log, since, totals
 
 KEYS = """
@@ -467,8 +467,7 @@ class Prompt:
 
     def __init__(self, session):
         self.session = session
-        self.boxed = (sys.stdin.isatty() and sys.stdout.isatty() and COLOR
-                      and "POC_PLAIN" not in os.environ)
+        self.boxed = key_by_key()
         self.cache = {}
         self.completer = Completer(session.ws.root, self._branches, self._models)
         saved = read_json(HISTORY_PATH).get("inputs")
@@ -546,8 +545,8 @@ def auto_tunnel(url, wanted):
     target = wanted or tunnel.saved_target()
     if not target and sys.stdin.isatty():
         try:
-            target = input("Model machine as user@address (Enter to skip): ").strip()
-        except (EOFError, KeyboardInterrupt):
+            target = ask("Model machine as user@address (Enter to skip): ", lower=False)
+        except KeyboardInterrupt:
             print()
     if not target:
         return None

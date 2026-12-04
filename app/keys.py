@@ -58,6 +58,11 @@ class PosixKeys:
         sys.stdout.write("\033[?2004h")  # ask for pastes to be marked, so their newlines do not submit
         return self
 
+    def flush(self):
+        """Throw away keys pressed before now."""
+        self.pending = ""
+        self.termios.tcflush(self.fd, self.termios.TCIFLUSH)
+
     def __exit__(self, *exc):
         sys.stdout.write("\033[?2004l")
         sys.stdout.flush()
@@ -128,8 +133,13 @@ class WindowsKeys:
         self.queue = []
         return self
 
+    def flush(self):
+        """Throw away keys pressed before now."""
+        self.kernel.FlushConsoleInputBuffer(self.handle)
+
     def __exit__(self, *exc):
-        self.kernel.SetConsoleMode(self.handle, self.saved)
+        # never leave the console without line input, echo and Ctrl+C, whatever it was before
+        self.kernel.SetConsoleMode(self.handle, normal_mode(self.saved.value))
 
     def _next(self):
         record, count = self.Record(), self.wintypes.DWORD()
@@ -157,6 +167,22 @@ class WindowsKeys:
         if key == "enter" and self._typed_ahead():
             return "newline"
         return key
+
+
+def normal_mode(mode):
+    """A console input mode with Ctrl+C, line input and echo on, and keys not sent as escape codes."""
+    return (mode | 0x1 | 0x2 | 0x4) & ~0x200
+
+
+def repair():
+    """Put a Windows console back into normal input, in case another program changed it."""
+    if os.name != "nt":
+        return
+    try:
+        with WindowsKeys():
+            pass  # leaving restores a normal mode
+    except (OSError, AttributeError):
+        pass  # not a console
 
 
 def reader():

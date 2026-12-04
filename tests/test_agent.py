@@ -690,6 +690,29 @@ class InputTests(Base):
             self.assertTrue(len(lines) <= 20 and row < len(lines) and column < 40, text[:5])
 
 
+class AnswerTests(unittest.TestCase):
+    def answer(self, *presses):
+        presses = list(presses)
+        source = mock.Mock(read=lambda: presses.pop(0))
+        with contextlib.redirect_stdout(io.StringIO()):
+            return ui.read_answer(source)
+
+    def test_typed_answers(self):
+        self.assertEqual(self.answer(("char", "n"), "backspace", ("char", "y"), "enter"), "y")
+        self.assertEqual(self.answer(("char", "y"), "esc"), "")
+        self.assertEqual(self.answer(None, "up", "tab", "newline"), "")
+        with self.assertRaises(KeyboardInterrupt):
+            self.answer(("char", "y"), "ctrl-c")
+
+    def test_console_mode_is_left_usable(self):
+        self.assertEqual(keys.normal_mode(0x200), 0x7)
+        self.assertEqual(keys.normal_mode(0x1F7), 0x1F7)
+
+    def test_changes_are_counted(self):
+        diff = tools.diff_text("a", "x\n", "y\nz\n")
+        self.assertEqual(ui.count_changes(diff), (2, 1))
+
+
 class ModeAndUsageTests(Scripted):
     def test_modes_cycle(self):
         seen = []

@@ -104,8 +104,10 @@ class Link:
         """Log in and wait until the port is forwarded. False if ssh gave up."""
         self.close()
         try:
+            # ssh gets no standard input, so it cannot take keys meant for the agent. It asks for
+            # passwords on the terminal itself.
             self.proc = subprocess.Popen(ssh_command(self.target, self.port, self.remote_port),
-                                         **unaffected_by_ctrl_c())
+                                         stdin=subprocess.DEVNULL, **unaffected_by_ctrl_c())
         except FileNotFoundError:
             line(False, "ssh was not found. It comes with Git for Windows and with Windows itself.")
             return False
