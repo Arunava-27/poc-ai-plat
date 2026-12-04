@@ -408,6 +408,21 @@ class TaskLogTests(Scripted):
         self.assertIn("interrupted", out.getvalue())
         self.assertNotIn("\x1b[2J", out.getvalue())
 
+    def test_totals_for_each_model(self):
+        self.script(self.command("exit 3"), self.command("echo no"))
+        self.ui.answers = [True, False]
+        self.session.send("one")
+        self.script(self.command("echo hi"))
+        self.ui.answers = [KeyboardInterrupt()]
+        self.session.send("two")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.show_stats(self.session.log)
+            cli.show_stats(tasklog.TaskLog())
+        self.assertIn("fake  2 task(s)", out.getvalue())
+        self.assertIn("refused 1, stopped 1 task(s)", out.getvalue())
+        self.assertIn("No tasks logged", out.getvalue())
+
     def test_a_log_that_cannot_be_written_does_not_stop_work(self):
         (self.root / "blocked").write_text("a file, not a folder")
         self.session.log = tasklog.TaskLog(self.root / "blocked" / "log.jsonl")
@@ -592,6 +607,47 @@ class BenchTests(unittest.TestCase):
         client.chat = lambda *a, **k: replies.pop(0) if replies else ("done", [])
         self.assertTrue(bench.run_task(client, bench.TASKS[0], "on")["passed"])
         self.assertFalse(bench.run_task(client, bench.TASKS[0], "on")["passed"])
+
+    def test_measures_come_from_the_task_log(self):
+        client = LLMClient("http://127.0.0.1:9/v1", "fake")
+        replies = [tool("read_file"), tool("read_file", path="nothing"), tool("run_command", command="echo hi")]
+        client.chat = lambda *a, **k: replies.pop(0) if replies else ("done", [])
+        with contextlib.redirect_stdout(io.StringIO()):
+            row = bench.bench(client, "on", bench.TASKS[:1])
+        self.assertEqual([row[k] for k in ("runs", "passed", "calls", "invalid", "errors", "refused")],
+                         [1, 0, 3, 1, 1, 1])
+        self.assertIn("0/1", bench.table([row], "on"))
+
+    def test_java_tasks_are_left_out_without_javac(self):
+        with mock.patch("shutil.which", return_value=None):
+            able, skipped = bench.available("rename")
+        self.assertEqual(([t["name"] for t in able], skipped), (["rename"], ["java: rename"]))
+
+    @unittest.skipUnless(shutil.which("javac"), "needs javac")
+    def test_java_checks_fail_before_and_pass_after_a_solution(self):
+        files = {t["name"]: t["files"] for t in bench.TASKS if "java" in t}
+        solved = {
+            "java: fix a bug": {"Stats.java": files["java: fix a bug"]["Stats.java"].replace(
+                "best = 0", "best = values[0]")},
+            "java: write code": {"Palindrome.java":
+                "public class Palindrome { public static boolean isPalindrome(String text) {"
+                " String t = text.toLowerCase().replaceAll(\"[^a-z0-9]\", \"\");"
+                " return new StringBuilder(t).reverse().toString().equals(t); } }"},
+            "java: rename": {name: text.replace("calc", "totalPrice")
+                             for name, text in files["java: rename"].items()},
+            "java: add a method": {"src/bank/Account.java": files["java: add a method"][
+                "src/bank/Account.java"].replace(
+                "    public long balance()", "    public void withdraw(long amount) {"
+                " if (amount > balance) throw new IllegalArgumentException(); balance -= amount; }\n"
+                "    public long balance()")},
+        }
+        for task in (t for t in bench.TASKS if "java" in t):
+            for content, expected in ((task["files"], False), ({**task["files"], **solved[task["name"]]}, True)):
+                with tempfile.TemporaryDirectory() as folder:
+                    for name, text in content.items():
+                        (Path(folder) / name).parent.mkdir(parents=True, exist_ok=True)
+                        (Path(folder) / name).write_text(text)
+                    self.assertEqual(bench.java_passes(task["java"], Path(folder)), expected, task["name"])
 
 
 class FakeOllama(BaseHTTPRequestHandler):

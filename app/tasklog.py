@@ -130,6 +130,32 @@ def asked(step):
     return step.decision.startswith("approved") or step.decision == "rejected"
 
 
+def tally(steps):
+    """The measures used to compare models and to see how often the user had to step in."""
+    calls = [s for s in steps if s.tool != "check"]
+    return {"calls": len(calls),
+            "invalid": sum(s.status == "invalid" for s in calls),
+            "errors": sum(s.status in ("error", "failed") for s in calls),
+            "repeats": sum(s.status == "blocked" for s in calls),
+            "questions": sum(asked(s) for s in steps),
+            "refused": sum(s.decision == "rejected" for s in steps)}
+
+
+def by_model(tasks):
+    """[(model, its tasks, outcome counts, totals of tally())], the most used model first."""
+    groups = {}
+    for task in tasks:
+        groups.setdefault(task.model, []).append(task)
+    found = []
+    for model, group in sorted(groups.items(), key=lambda item: -len(item[1])):
+        outcomes = {}
+        for task in group:
+            outcome = task.outcome or "interrupted"
+            outcomes[outcome] = outcomes.get(outcome, 0) + 1
+        found.append((model, len(group), outcomes, tally([s for task in group for s in task.steps])))
+    return found
+
+
 def counts(steps):
     """The totals worth showing for a task, as words."""
     def plural(n, one, many=None):

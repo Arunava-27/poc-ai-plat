@@ -181,7 +181,7 @@ the agent.
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
 | `/doctor` | Check the model server and git, and send a test request |
 | `/requests [n]` | Recent model requests: duration, tokens, errors |
-| `/tasks [n]` | What each task did: tool calls, approvals and results (see below) |
+| `/tasks [n\|stats]` | What each task did: tool calls, approvals and results (see below) |
 | `/exit` | Quit |
 
 The agent never commits on its own.
@@ -199,7 +199,7 @@ conversion made is a whole number written as text, such as `"40"`.
 `check not run`, `unfinished`, `stopped`, `model error` or `crashed`. `finished` means the model
 completed its work, and the check passed if one ran; without a check, nothing proves the result.
 `/tasks 1` shows every step of the latest one: the tool, its target, who allowed it, how it ended
-and the exit code or error.
+and the exit code or error. `/tasks stats` totals these for each model.
 
 The log is kept in `~/.poc-agent/tasks/`, outside your project. It records your request (the first
 200 characters), paths, commands, addresses and search texts, but no file contents, keyboard input
@@ -338,27 +338,45 @@ on demand. Details can get lost; use `/new` for an unrelated task.
 ## Models
 
 Add models on the **model machine** with `ollama pull <name>`, then switch in the agent with
-`/model`. To compare them on four small tasks (pass or fail, time, tokens, share on the GPU):
+`/model`. To compare them on small coding tasks, four in Python and plain files and four in Java:
 
 ```bash
 poc-bench
 ```
 
-or only some: `poc-bench qwen3.5:9b qwen3.5:4b`. Add `--think off` to compare without thinking.
-Edits are accepted and the model's commands refused, but **judging a task runs the Python the model
-wrote**, with your user's permissions. Four tasks are a quick smoke test, not a ranking.
+or only some: `poc-bench qwen3.5:9b qwen3.5:4b`.
 
-Measured on the RTX 3050 8 GB with a 16k context, one run of each, total time for the four tasks:
+| Option | Does |
+| --- | --- |
+| `--think off` | Compare without thinking |
+| `--only java` | Only the tasks with this in their name |
+| `--repeat 3` | Run every task several times; single runs vary a lot |
 
-| Model | Passed | Thinking off | Thinking on | On GPU |
-| --- | --- | --- | --- | --- |
-| `qwen3.5:4b` | 4/4 both | 28 s | 52 s | 100% |
-| `qwen3.5:9b` (default) | 4/4 both | 40 s | 97 s | 88-100% |
-| `mimo-v2.6:9b` | 4/4 both | 63 s | 48 s | 88-100% |
-| `granite4.2:8b` | 4/4 both | 232 s | 904 s | 80% |
+The Java tasks need `javac` where the benchmark runs, and are skipped without it. Edits are accepted
+and the model's commands refused, but **judging a task runs the Python and Java the model wrote**,
+with your user's permissions.
 
-Times include loading each model and vary from run to run (the answers differ in length). All four
-passed every task, so this separates them on speed only.
+Besides passes and time, the table counts what each model needed, taken from the task log: tool
+calls, `invalid` calls (they broke a tool's contract), `errors`, `repeats` (blocked because the same
+call was sent again) and `commands` (times it asked to run something). For your own work,
+`/tasks stats` gives the same for each model, plus how often you answered, refused or stopped it.
+
+Measured on the RTX 3050 8 GB with a 16k context. Times are for one pass through the eight tasks:
+the average of three passes with thinking off, and a single pass with it on.
+
+| Model | Passed, thinking off | Time | Passed, thinking on | Time | On GPU |
+| --- | --- | --- | --- | --- | --- |
+| `qwen3.5:4b` | 23/24 | 49 s | 8/8 | 95 s | 100% |
+| `qwen3.5:9b` (default) | 23/24 | 150 s | 8/8 | 250 s | 84% |
+| `mimo-v2.6:9b` | 23/24 | 151 s | 8/8 | 148 s | 86% |
+
+With thinking off, over 24 runs: `qwen3.5:9b` made 74 tool calls with none invalid or repeated;
+`qwen3.5:4b` made 85, with 10 repeats; `mimo-v2.6:9b` made 161, with 6 invalid, 21 repeats and 40
+requests to run a command. Repeats mostly follow the benchmark refusing commands, so a model that
+likes to run its work scores worse here than it might with you.
+
+Times include loading each model. The tasks are small and every model passes nearly all of them, so
+this separates them on speed and behaviour more than on coding ability.
 
 ## Monitoring
 

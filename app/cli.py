@@ -442,7 +442,10 @@ def command(session, line):
     elif name == "/doctor":
         doctor(session)
     elif name == "/tasks":
-        show_tasks(session.log, int(rest) if rest.isdigit() else None)
+        if rest == "stats":
+            show_stats(session.log)
+        else:
+            show_tasks(session.log, int(rest) if rest.isdigit() else None)
     elif name == "/requests":
         show_requests(int(rest) if rest.isdigit() else 10)
     elif name == "/init":
@@ -542,7 +545,7 @@ def show_tasks(log, number=None):
                   + paint(f"{outcome:<15}", OUTCOME_COLORS.get(outcome, "yellow"))
                   + clean(tasklog.short(task.request, max(20, width() - 40))))
             print(paint(f"      {tasklog.counts(task.steps)}", "dim"))
-        print(paint("  /tasks <n> shows each step", "dim"))
+        print(paint("  /tasks <n> shows each step, /tasks stats the totals", "dim"))
     elif not 1 <= number <= len(tasks):
         print("No such task. See /tasks.")
     else:
@@ -559,6 +562,21 @@ def show_tasks(log, number=None):
                 print(paint("  " + " " * 22 + clean(f" {SYM['sep']} ".join(n for n in notes if n)), "dim"))
         if not task.steps:
             print(paint("  no tools were used", "dim"))
+
+
+def show_stats(log):
+    """How the tasks in this folder went, for each model."""
+    found = tasklog.by_model(log.tasks())
+    if not found:
+        print("No tasks logged yet for this folder.")
+    for model, number, outcomes, total in found:
+        print(paint(f"  {clean(model) or '(unknown model)'}", "bold") + f"  {number} task(s)")
+        print("    ended     " + ", ".join(f"{n} {clean(name)}" for name, n in
+                                           sorted(outcomes.items(), key=lambda item: -item[1])))
+        print(f"    calls     {total['calls']}: {total['invalid']} invalid, {total['errors']} failed or in error, "
+              f"{total['repeats']} blocked repeats")
+        print(f"    you       answered {total['questions']} question(s), refused {total['refused']}, "
+              f"stopped {outcomes.get('stopped', 0)} task(s)")
 
 
 def show_requests(count):
