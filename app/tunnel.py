@@ -8,6 +8,7 @@ import argparse
 import http.client
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -82,6 +83,52 @@ def probe(port, model, timeout=5):
 
 def line(good, text):
     print(paint(f"  {SYM['ok'] if good else SYM['no']} {text}", "green" if good else "red"))
+
+
+def unaffected_by_ctrl_c():
+    """Popen settings that keep Ctrl+C, used to stop the agent, from closing its tunnel. The child
+    stays on the same terminal, so ssh can still ask for a password."""
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"preexec_fn": lambda: signal.signal(signal.SIGINT, signal.SIG_IGN)}
+
+
+class Link:
+    """A tunnel that another program opens for itself and closes when it ends."""
+
+    def __init__(self, target, port, remote_port=11434):
+        self.target, self.port, self.remote_port = target, port, remote_port
+        self.proc = None
+
+    def open(self):
+        """Log in and wait until the port is forwarded. False if ssh gave up."""
+        self.close()
+        try:
+            self.proc = subprocess.Popen(ssh_command(self.target, self.port, self.remote_port),
+                                         **unaffected_by_ctrl_c())
+        except FileNotFoundError:
+            line(False, "ssh was not found. It comes with Git for Windows and with Windows itself.")
+            return False
+        try:
+            while self.alive() and not port_open(self.port):
+                time.sleep(0.3)
+        except KeyboardInterrupt:
+            self.close()
+            raise
+        return self.alive()
+
+    def alive(self):
+        return self.proc is not None and self.proc.poll() is None
+
+    def close(self):
+        if self.alive():
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+        self.proc = None
 
 
 def report(health, port, model, via):

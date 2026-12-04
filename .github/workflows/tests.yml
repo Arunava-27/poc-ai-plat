@@ -1,0 +1,37 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python: ["3.10", "3.12"]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Unit tests
+        run: python -m unittest -v
+      - name: Start the tools from bash (Git Bash on Windows)
+        shell: bash
+        run: |
+          ./poc-tunnel --help
+          ./poc-bench --help
+          printf '/doctor\n/exit\n' | ./poc-agent . --no-tunnel --model-url http://127.0.0.1:9/v1
+      - name: Start the tools from cmd
+        if: runner.os == 'Windows'
+        shell: cmd
+        run: |
+          call poc-tunnel.cmd --help
+          call poc-agent.cmd --help

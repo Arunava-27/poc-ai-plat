@@ -5,6 +5,9 @@ import tempfile
 import threading
 import os
 import re
+import shutil
+import signal
+import socket
 import subprocess
 import sys
 import time
@@ -499,17 +502,92 @@ class TunnelTests(unittest.TestCase):
         self.assertIn("127.0.0.1:1:127.0.0.1:2", command)
 
 
-@unittest.skipIf(os.name == "nt", "uses /bin/bash to stand in for Git Bash")
+def find_bash():
+    """bash, or on Windows the one that comes with Git (not the WSL launcher in System32)."""
+    if os.name != "nt":
+        return shutil.which("bash")
+    git = shutil.which("git")
+    found = Path(git).parents[1] / "bin" / "bash.exe" if git else None
+    return str(found) if found and found.is_file() else None
+
+
+FAKE_SSH = """#!/usr/bin/env python3
+import socket, sys, time
+port = int(sys.argv[sys.argv.index("-L") + 1].split(":")[1])
+if sys.argv[-1] == "bad@host":
+    sys.exit(255)
+listener = socket.create_server(("127.0.0.1", port))
+time.sleep(60)
+"""
+
+
+@unittest.skipIf(os.name == "nt", "the stand-in for ssh is a script")
+class AutoTunnelTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        fake = Path(tmp.name) / "ssh"
+        fake.write_text(FAKE_SSH)
+        fake.chmod(0o755)
+        for patch in (mock.patch.dict(os.environ, {"PATH": tmp.name + os.pathsep + os.environ["PATH"]}),
+                      mock.patch.object(tunnel, "CONFIG", Path(tmp.name) / "tunnel.json")):
+            patch.start()
+            self.addCleanup(patch.stop)
+        with socket.create_server(("127.0.0.1", 0)) as probe:
+            self.port = probe.getsockname()[1]
+        self.url = f"http://127.0.0.1:{self.port}/v1"
+
+    def start(self, target):
+        with contextlib.redirect_stdout(io.StringIO()):
+            link = cli.auto_tunnel(self.url, target)
+        if link:
+            self.addCleanup(link.close)
+        return link
+
+    def test_opens_survives_ctrl_c_and_closes(self):
+        link = self.start("me@host")
+        self.assertTrue(link.alive())
+        self.assertEqual(tunnel.saved_target(), "me@host")
+        time.sleep(0.3)
+        link.proc.send_signal(signal.SIGINT)
+        time.sleep(0.3)
+        self.assertTrue(link.alive())
+        self.assertIsNone(self.start("me@host"))  # the port is taken: nothing new is opened
+        link.close()
+        self.assertFalse(tunnel.port_open(self.port))
+
+    def test_failure_is_not_remembered(self):
+        self.assertIsNone(self.start("bad@host"))
+        self.assertEqual(tunnel.saved_target(), "")
+
+    def test_only_local_urls_get_a_tunnel(self):
+        self.assertEqual(cli.local_port("http://localhost:1234/v1"), 1234)
+        self.assertIsNone(cli.local_port("http://192.168.1.10:11434/v1"))
+        self.assertIsNone(cli.local_port("http://localhost:nonsense/v1"))
+
+
+@unittest.skipUnless(os.name == "nt", "Windows console")
+class WindowsTests(unittest.TestCase):
+    def test_key_reader_starts_or_says_there_is_no_console(self):
+        try:
+            with keys.WindowsKeys():
+                pass
+        except OSError:
+            pass  # expected where input is not a console, as on a build server
+
+
+@unittest.skipUnless(find_bash(), "needs bash (Git Bash on Windows)")
 class BashTests(Base):
     def test_commands_run_in_the_given_bash(self):
-        with mock.patch.dict(os.environ, {"POC_SHELL": "/bin/bash"}):
+        with mock.patch.dict(os.environ, {"POC_SHELL": find_bash()}):
             command = "printf '%s\\n' \"a b\" '$HOME' > out.txt\n[[ -f out.txt ]] && cat out.txt"
             result = tools.Workspace(self.root).run_command(command)
         self.assertEqual(result, "exit code 0\na b\n$HOME\n")
 
     def test_launcher_starts_a_tool(self):
         launcher = Path(__file__).resolve().parent.parent / "poc-tunnel"
-        done = subprocess.run(["bash", str(launcher), "--help"], capture_output=True, text=True, cwd=self.root)
+        done = subprocess.run([find_bash(), launcher.as_posix(), "--help"], capture_output=True, text=True,
+                              cwd=self.root)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("--status", done.stdout)
 

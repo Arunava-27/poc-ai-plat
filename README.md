@@ -59,7 +59,7 @@ In Git Bash, clone or copy this repository, `cd` into it, and add it to your `PA
 echo "export PATH=\"\$PATH:$PWD\"" >> ~/.bashrc && source ~/.bashrc
 ```
 
-Use two Git Bash windows: one for `poc-tunnel` (step 3), one for `poc-agent` inside your project.
+One Git Bash window in your project is enough (step 3).
 When started this way, **the agent's commands run in Git Bash** too. The default Git Bash window
 is bridged to Python with `winpty`, which ships with Git; this happens automatically.
 
@@ -76,7 +76,20 @@ mkdir -p ~/.local/bin && ln -s "$PWD/poc-agent" "$PWD/poc-tunnel" "$PWD/poc-benc
 
 (`~/.local/bin` must be on your `PATH`.)
 
-## 3. Connect the two machines
+## 3. Start with one command
+
+Inside your project, the first time, name the model machine:
+
+```bash
+poc-agent --tunnel USER@MODEL_MACHINE_IP
+```
+
+After that, plain `poc-agent` is enough. If nothing answers on the local port, it opens the SSH
+tunnel itself (type your password if asked), closes it when you leave, and reopens it before your
+next request if it dropped. If a tunnel is already open it is used as it is. `--no-tunnel` turns
+this off. With an SSH key (below) nothing needs typing.
+
+## The tunnel on its own
 
 Ollama has no authentication, so don't open it to the whole network. By default it listens only
 on the model machine itself, and `poc-tunnel` reaches it through SSH. On the **app machine**, run
@@ -104,18 +117,13 @@ ssh-keygen -t ed25519
 ssh-copy-id USER@MODEL_MACHINE_IP
 ```
 
-## 4. Start the agent
-
-Inside any project:
-
-```bash
-poc-agent
-```
+## 4. Options
 
 You can also pass the folder: `poc-agent path/to/project`.
 
 | Option | Meaning |
 | --- | --- |
+| `--tunnel USER@ADDRESS`, `--no-tunnel` | Model machine to connect to; never open a tunnel |
 | `--model-url` / `MODEL_URL` | Any OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`) |
 | `--model` / `MODEL_NAME` | Model on that server (default: the one chosen with `/model`, else `qwen3.5:9b`) |
 | `MODEL_API_KEY` | Sent as a bearer token, if your server needs one |
@@ -284,6 +292,9 @@ mkdir -p /tmp/agent-demo && ./poc-agent /tmp/agent-demo --model-url http://127.0
 ```bash
 python3 -m unittest
 ```
+
+GitHub runs them on Windows and Linux after every push (`.github/workflows/tests.yml`). That does
+not cover how keys and colours behave in a real terminal.
 
 ## Limits (it is a POC)
 

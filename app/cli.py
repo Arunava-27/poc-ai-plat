@@ -8,9 +8,10 @@ import os
 import sys
 import textwrap
 import time
+import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops
+from . import editor, gitops, tunnel
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from .llm import LLMClient, LLMError
@@ -392,7 +393,7 @@ def doctor(session):
     problem = check_model(client)
     if problem:
         report(False, problem)
-        print("    Check that poc-tunnel is running in another window and shows 'connected'.")
+        print("    Check that the model machine is on. poc-tunnel --status tests the connection.")
     else:
         report(True, f"model server answers in {time.monotonic() - began:.2f}s and has {client.model}")
         print(paint("    sending a test request (the first one can take a minute)...", "dim"))
@@ -513,11 +514,61 @@ class Prompt:
         return line
 
 
+def local_port(url):
+    """The port, if the model URL points at this machine, where a tunnel would listen."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return parsed.port if parsed.hostname in ("127.0.0.1", "localhost", "::1") else None
+    except ValueError:
+        return None
+
+
+def connect(link):
+    """Open the tunnel and say how it went. Returns True if it is open."""
+    print(paint(f" Connecting to {link.target} ...  (type your password if ssh asks)", "dim"), flush=True)
+    try:
+        opened = link.open()
+    except KeyboardInterrupt:
+        print()
+        opened = False
+    if opened:
+        print(paint(f" {SYM['ok']} tunnel open", "green"))
+    else:
+        print(paint(f" {SYM['no']} Could not open the tunnel. Check that this works: ssh {link.target}", "red"))
+    return opened
+
+
+def auto_tunnel(url, wanted):
+    """Open the tunnel to the model machine if nothing answers on the port yet. Returns it or None."""
+    port = local_port(url)
+    if not port or tunnel.port_open(port):
+        return None  # a remote URL, a model on this machine, or a tunnel that is already open
+    target = wanted or tunnel.saved_target()
+    if not target and sys.stdin.isatty():
+        try:
+            target = input("Model machine as user@address (Enter to skip): ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+    if not target:
+        return None
+    if not tunnel.valid_target(target):
+        print(paint("The model machine must look like user@address.", "red"))
+        return None
+    link = tunnel.Link(target, port)
+    if not connect(link):
+        return None
+    tunnel.save_target(target)  # only an address that worked is remembered
+    return link
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog="poc-agent", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder", nargs="?", default=".", help="project folder (default: current)")
     p.add_argument("--model-url", default=os.environ.get("MODEL_URL", "http://127.0.0.1:11434/v1"))
+    p.add_argument("--tunnel", metavar="USER@ADDRESS",
+                   help="the model machine; remembered, and connected to when you start")
+    p.add_argument("--no-tunnel", action="store_true", help="never open an SSH tunnel")
     p.add_argument("--model", help=f"default: the one chosen with /model, else {DEFAULT_MODEL}")
     p.add_argument("--auto-accept", action="store_true", help="accept edits without asking")
     p.add_argument("-c", "--continue", dest="resume", action="store_true",
@@ -536,6 +587,16 @@ def main(argv=None):
     model = (args.model or os.environ.get("MODEL_NAME") or read_json(CONFIG_PATH).get("model")
              or DEFAULT_MODEL)
     client = LLMClient(args.model_url, model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
+    link = None if args.no_tunnel else auto_tunnel(args.model_url, args.tunnel)
+    try:
+        converse(args, root, model, client, link)
+    finally:
+        if link:
+            link.close()
+
+
+def converse(args, root, model, client, link):
+    """Set up the session and handle input until the user leaves."""
     ui = TerminalUI()
     session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()),
                                    ProjectSettings(PROJECTS_PATH, root.resolve()))
@@ -557,7 +618,8 @@ def main(argv=None):
     notices = []
     if problem:
         notices += [(problem, "red"),
-                    ("Is poc-tunnel running in another window? It shows the connection status.", "yellow")]
+                    ("Is the model machine on? Start with --tunnel user@address, or run poc-tunnel "
+                     "in another window to see the connection status.", "yellow")]
     if not repo:
         notices.append(("Not a git repository. Use /init to track changes.", "yellow"))
     if session.instructions():
@@ -590,6 +652,9 @@ def main(argv=None):
         if not line:
             continue
         try:
+            if link and not link.alive() and line not in ("/exit", "/quit"):
+                print(paint("The tunnel dropped.", "yellow"))
+                connect(link)
             if line.startswith("/"):
                 first, began = len(client.history), time.monotonic()
                 if not command(session, line):
