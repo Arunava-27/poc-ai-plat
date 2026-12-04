@@ -1,10 +1,2 @@
-#!/usr/bin/env python3
-"""Launcher for the model-machine monitor."""
-import os
-import sys
-
-sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
-
-from app.monitor import main  # noqa: E402
-
-main()
+#!/usr/bin/env bash
+exec bash "$(dirname "$(readlink -f "$0")")/run.sh" monitor "$@"

@@ -26,12 +26,17 @@ def run(*command):
         return ""
 
 
-def get(url, path):
+def get(url, path, timeout=3):
     try:
-        with urllib.request.urlopen(url + path, timeout=3) as response:
+        with urllib.request.urlopen(url + path, timeout=timeout) as response:
             return json.load(response)
     except (OSError, ValueError):
         return None
+
+
+def gpu_share(model):
+    """Percentage of a loaded model that sits in video memory."""
+    return round(100 * model.get("size_vram", 0) / max(model.get("size", 1), 1))
 
 
 def parse_log(text):
@@ -62,7 +67,7 @@ def snapshot(url, minutes):
 
     models = (get(url, "/api/ps") or {}).get("models") or []
     for m in models:
-        share = round(100 * m.get("size_vram", 0) / max(m.get("size", 1), 1))
+        share = gpu_share(m)
         row("Model", f"{m.get('name')} loaded, {share}% on GPU, context {m.get('context_length', '?')}",
             "yellow" if share < 70 else None)
     if not models:

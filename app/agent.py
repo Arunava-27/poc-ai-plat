@@ -48,10 +48,13 @@ class Session:
         self.prompts = []  # what the user typed, for listing and resuming
 
     def system_prompt(self):
-        shell = "cmd.exe" if platform.system() == "Windows" else "/bin/sh"
+        windows = platform.system() == "Windows"
+        shell = "bash" if tools.bash_override() else "cmd.exe" if windows else "/bin/sh"
         system = f"{SYSTEM_PROMPT}\nThe computer runs {platform.system()}; run_command uses {shell}."
         if shell == "cmd.exe":
             system += " Use Windows commands only: there is no printf, true, ls, cat or grep."
+        elif shell == "bash" and windows:
+            system += " This is Git Bash: use Unix commands and forward slashes. Python is `python`."
         notes = self.instructions()
         if notes:
             system += f"\n\nProject instructions from {INSTRUCTIONS_FILE}:\n{notes}"

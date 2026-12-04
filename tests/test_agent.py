@@ -4,12 +4,14 @@ import json
 import tempfile
 import threading
 import os
+import subprocess
 import sys
 import unittest
-from http.server import ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-from app import cli, gitops, monitor, tools, ui
+from app import cli, gitops, monitor, tools, tunnel, ui
 from app.agent import Session
 from app.llm import LLMClient, LLMError, normalise
 from app.store import SessionStore
@@ -316,6 +318,57 @@ class SmartAgentTests(Base):
             second.undo()
             self.assertFalse((self.root / "n.txt").exists())
             self.assertEqual(store.load(first.id)["turns"], [])
+
+
+class FakeOllama(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        body = {"/api/version": {"version": "9.9"}, "/api/tags": {"models": [{"name": "m"}]},
+                "/api/ps": {"models": [{"name": "m", "size": 100, "size_vram": 86}]}}[self.path]
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(json.dumps(body).encode())
+
+
+class TunnelTests(unittest.TestCase):
+    def test_health_is_read_through_the_port(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), FakeOllama)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_address[1]
+        try:
+            health = tunnel.probe(port, "m")
+            self.assertEqual((health["version"], health["installed"], health["loaded"]),
+                             ("9.9", True, "m loaded, 86% on GPU"))
+            self.assertFalse(tunnel.probe(port, "other")["installed"])
+        finally:
+            server.shutdown()
+            server.server_close()
+        self.assertIsNone(tunnel.probe(port, "m", timeout=1))
+
+    def test_ssh_options_cannot_be_injected(self):
+        self.assertTrue(tunnel.valid_target("me@192.168.1.10"))
+        for bad in ("", "-oProxyCommand=x", "me@host -v"):
+            self.assertFalse(tunnel.valid_target(bad), bad)
+        command = tunnel.ssh_command("me@host", 1, 2)
+        self.assertEqual((command[0], command[-1]), ("ssh", "me@host"))
+        self.assertIn("127.0.0.1:1:127.0.0.1:2", command)
+
+
+@unittest.skipIf(os.name == "nt", "uses /bin/bash to stand in for Git Bash")
+class BashTests(Base):
+    def test_commands_run_in_the_given_bash(self):
+        with mock.patch.dict(os.environ, {"POC_SHELL": "/bin/bash"}):
+            command = "printf '%s\\n' \"a b\" '$HOME' > out.txt\n[[ -f out.txt ]] && cat out.txt"
+            result = tools.Workspace(self.root).run_command(command)
+        self.assertEqual(result, "exit code 0\na b\n$HOME\n")
+
+    def test_launcher_starts_a_tool(self):
+        launcher = Path(__file__).resolve().parent.parent / "poc-tunnel"
+        done = subprocess.run(["bash", str(launcher), "--help"], capture_output=True, text=True, cwd=self.root)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("--status", done.stdout)
 
 
 class TerminalTests(unittest.TestCase):

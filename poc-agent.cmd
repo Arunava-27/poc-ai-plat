@@ -1,2 +1,2 @@
 @echo off
-python "%~dp0poc-agent" %*
+python "%~dp0launch.py" agent %*

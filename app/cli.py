@@ -13,6 +13,7 @@ from . import gitops
 from .agent import Session
 from .llm import LLMClient, LLMError
 from .store import SessionStore
+from .tools import bash_override
 from .ui import SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
 
 HELP = """Type what you want built or changed.
@@ -176,7 +177,7 @@ def doctor(session):
     problem = check_model(client)
     if problem:
         report(False, problem)
-        print("    Check that the SSH tunnel window is open and Ollama is running on the model machine.")
+        print("    Check that poc-tunnel is running in another window and shows 'connected'.")
     else:
         report(True, f"model server answers in {time.monotonic() - began:.2f}s and has {client.model}")
         print(paint("    sending a test request (the first one can take a minute)...", "dim"))
@@ -186,6 +187,8 @@ def doctor(session):
             report(True, f"model replied in {time.monotonic() - began:.1f}s")
         except LLMError as e:
             report(False, str(e))
+    shell = bash_override() or ("cmd.exe" if os.name == "nt" else "/bin/sh")
+    print(paint(f"    commands run in {shell}", "dim"))
     try:
         repo = gitops.is_repo(session.ws.root)
         report(repo, "folder is a git repository" if repo else "folder is not a git repository (/init)")
@@ -260,6 +263,7 @@ def main(argv=None):
     problem = check_model(client)
     if problem:
         print(paint("Warning: " + problem, "red"))
+        print(paint("Is poc-tunnel running in another window? It shows the connection status.", "yellow"))
     if not gitops.is_repo(session.ws.root):
         print(paint("Not a git repository. Use /init to track changes.", "yellow"))
 

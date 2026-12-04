@@ -40,52 +40,73 @@ ollama pull qwen3.5:9b
 `ollama ps` (while a request is running) shows whether the model fits on the GPU. If much of it
 is on the CPU, replies will be slow; try a smaller model.
 
-## 2. Connect the two machines
+## 2. App machine
 
-Ollama has no authentication, so don't open it to the whole network. By default it listens only
-on the model machine itself. From the **app machine**, open an SSH tunnel and leave it running
-(the model machine needs an SSH server, e.g. `openssh-server`):
+Needs Python 3.10+, git and an `ssh` client. No packages to install, and no GPU.
+On the model machine you need an SSH server (e.g. `openssh-server`).
 
-```bash
-ssh -N -L 11434:127.0.0.1:11434 USER@MODEL_MACHINE_IP
-```
+### Windows with Git Bash
 
-## 3. App machine
-
-Needs Python 3.10+ and git. No packages to install, and no GPU.
-
-### Windows
-
-Install both from PowerShell, then open a new window:
+If Python or Git is missing, install them from PowerShell and open a new window:
 
 ```powershell
 winget install Python.Python.3.12 Git.Git
 ```
 
-Clone or copy this repository, `cd` into it, and add it to your `PATH`:
+In Git Bash, clone or copy this repository, `cd` into it, and add it to your `PATH`:
 
-```powershell
-[Environment]::SetEnvironmentVariable("Path", [Environment]::GetEnvironmentVariable("Path", "User") + ";$PWD", "User")
+```bash
+echo "export PATH=\"\$PATH:$PWD\"" >> ~/.bashrc && source ~/.bashrc
 ```
 
-Open a new window. The SSH tunnel from step 2 runs in its own window (the `ssh` client is
-built into Windows 10 and 11). Then, inside any project:
+Use two Git Bash windows: one for `poc-tunnel` (step 3), one for `poc-agent` inside your project.
+When started this way, **the agent's commands run in Git Bash** too. The default Git Bash window
+is bridged to Python with `winpty`, which ships with Git; this happens automatically.
 
-```powershell
-poc-agent
-```
-
-Commands the agent runs go through `cmd.exe`.
+PowerShell and Command Prompt work as well (add the folder to your Windows `PATH`); there the
+agent's commands run in `cmd.exe`.
 
 ### Linux or macOS
 
 From this repository:
 
 ```bash
-mkdir -p ~/.local/bin && ln -s "$PWD/poc-agent" ~/.local/bin/poc-agent
+mkdir -p ~/.local/bin && ln -s "$PWD/poc-agent" "$PWD/poc-tunnel" ~/.local/bin/
 ```
 
-Then start it inside any project (`~/.local/bin` must be on your `PATH`):
+(`~/.local/bin` must be on your `PATH`.)
+
+## 3. Connect the two machines
+
+Ollama has no authentication, so don't open it to the whole network. By default it listens only
+on the model machine itself, and `poc-tunnel` reaches it through SSH. On the **app machine**, run
+this once with your model machine's user and address, and leave it running:
+
+```bash
+poc-tunnel USER@MODEL_MACHINE_IP
+```
+
+Type the SSH password if asked. It then shows **Connected successfully**, the Ollama version,
+whether the model is installed and loaded, and a status line with uptime and response time.
+It reports when the connection drops or the model server stops answering, and reconnects.
+The address is remembered, so later a plain `poc-tunnel` is enough. Ctrl+C disconnects.
+`poc-tunnel --status` checks once. If port 11434 is busy, use `--port` and give `poc-agent`
+the matching `--model-url`.
+
+To stop typing the password (also on every reconnect), set up an SSH key on the app machine
+(skip the first command if you already have one):
+
+```bash
+ssh-keygen -t ed25519
+```
+
+```bash
+ssh-copy-id USER@MODEL_MACHINE_IP
+```
+
+## 4. Start the agent
+
+Inside any project:
 
 ```bash
 poc-agent
@@ -156,7 +177,7 @@ journalctl -u ollama -f
 
 | Symptom | Likely cause |
 | --- | --- |
-| "Cannot talk to model server" | SSH tunnel window closed, or Ollama stopped |
+| "Cannot talk to model server" | `poc-tunnel` not running or reconnecting, or Ollama stopped |
 | Monitor shows no SSH connection | The tunnel is not open |
 | Spinner past 90 s, GPU busy | The model is slow; wait, or Ctrl+C |
 | Spinner running, GPU idle, no new requests | The request is not arriving; restart the tunnel |

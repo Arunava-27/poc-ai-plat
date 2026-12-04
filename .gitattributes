@@ -1,3 +1,5 @@
 *.cmd text eol=crlf
+*.sh text eol=lf
 poc-agent text eol=lf
+poc-tunnel text eol=lf
 poc-monitor text eol=lf

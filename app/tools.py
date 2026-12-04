@@ -37,6 +37,12 @@ def kill_tree(proc):
         os.killpg(proc.pid, signal.SIGKILL)
 
 
+def bash_override():
+    """The bash that poc-agent was started from in Git Bash on Windows, or None."""
+    path = os.environ.get("POC_SHELL", "")
+    return path if path and os.path.isfile(path) else None
+
+
 def is_git_dir(part):
     # Windows also reaches .git as ".git.", ".git ", ".git::$INDEX_ALLOCATION" or "git~1"
     return part.split(":")[0].rstrip(". ").lower() in (".git", "git~1")
@@ -182,14 +188,19 @@ class Workspace:
         full.write_bytes(after.encode("utf-8"))
 
     def run_command(self, command, timeout=120, input=""):
-        if os.name == "nt" and "\n" in command.strip():
+        bash = bash_override()
+        if os.name == "nt" and not bash and "\n" in command.strip():
             # cmd.exe silently runs only the first line and can still report success
             raise ToolError("Commands must be a single line. Use the input argument for keyboard input.")
         if input and not input.endswith("\n"):
             input += "\n"
         data = input.encode("utf-8") if input else None
+        args, env = command, None
+        if bash:
+            # handed over in a variable, so that Windows argument quoting cannot alter it
+            args, env = [bash, "-c", 'eval "$POC_COMMAND"'], {**os.environ, "POC_COMMAND": command}
         proc = subprocess.Popen(
-            command, shell=True, cwd=self.root, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+            args, shell=not bash, env=env, cwd=self.root, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
         )
         deadline = time.monotonic() + timeout
