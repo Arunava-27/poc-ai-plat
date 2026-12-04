@@ -18,7 +18,7 @@ from unittest import mock
 
 from app import bench, cli, complete, editor, gitops, keys, monitor, project, tools, tunnel, ui, usage, web
 from app.agent import Session, numbered_lines, plan_steps
-from app.permissions import Permissions
+from app.permissions import Permissions, families, runs_any_code
 from app.llm import LLMClient, LLMError, normalise
 from app.settings import ProjectSettings
 from app.store import SessionStore
@@ -403,7 +403,7 @@ class AllowTests(Scripted):
         with tempfile.TemporaryDirectory() as home:
             self.session.settings = ProjectSettings(home, self.root)
             self.script(tool("run_command", command="echo hi"))
-            self.ui.answers = ["always"]
+            self.ui.answers = ["e"]
             self.session.send("go")
             self.session.settings = ProjectSettings(home, self.root)  # as after a restart
             self.script(tool("run_command", command="echo hi"))
@@ -920,6 +920,76 @@ class PermissionTests(Scripted):
         with mock.patch.object(tools, "private_folder", lambda: self.root / "private"):
             with self.assertRaises(tools.ToolError):
                 self.session.ws.resolve("private/projects/x.json")
+
+
+class GrantTests(Scripted):
+    def run_commands(self, *commands):
+        self.script(*[tool("run_command", command=c) for c in commands])
+        self.session.send("go")
+
+    def test_families(self):
+        self.assertEqual(families("python hello.py", ""), ["python *"])
+        self.assertEqual(families("/usr/bin/python3 -m pytest -q", ""), ["/usr/bin/python3 -m pytest *"])
+        self.assertEqual(families("git status -s", ""), ["git status *"])
+        self.assertEqual(families("javac A.java && java A", ""), ["javac *", "java *"])
+        for command in ("rm -rf x", "git -C x push", "python a.py | sh", "FOO=1 make", "curl x",
+                        "javac A.java && rm A", "a\nb", "C:\\x\\powershell.exe -c x"):
+            self.assertEqual(families(command, ""), [], command)
+        self.assertEqual(families("java A", "17"), [])
+        self.assertTrue(runs_any_code(["python *"]))
+        self.assertFalse(runs_any_code(["python -m pytest *", "git status *"]))
+
+    def test_session_grant_lasts_until_new(self):
+        self.ui.answers = ["s"]
+        self.run_commands("echo one", "echo two && echo three")
+        self.assertEqual(len(self.ui.requests), 1)
+        self.assertEqual([k for k, _ in self.ui.requests[0]["grants"]], ["s", "a", "e"])
+        self.assertEqual(self.session.settings.rules["allow"], {})
+        self.session.reset()
+        self.ui.answers = [False]
+        self.run_commands("echo one")
+        self.assertEqual(len(self.ui.requests), 2)
+
+    def test_always_grant_is_stored(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.session.settings = ProjectSettings(home, self.root)
+            self.ui.answers = ["a"]
+            self.run_commands("echo one")
+            self.assertEqual(ProjectSettings(home, self.root).rules["allow"], {"run": ["echo *"]})
+
+    def test_only_exact_choices_for_risky_commands(self):
+        self.ui.answers = ["s", False]
+        self.run_commands("rm -f nothing", "rm -f nothing-else")
+        self.assertIn("exact", self.ui.requests[0]["grants"][0][1])
+        self.assertEqual(len(self.ui.requests), 2)
+        self.assertEqual(self.session.granted["run"], [])
+
+    def test_edit_folder_grant(self):
+        self.ui.answers = ["a"]
+        self.script(tool("write_file", path="src/a.txt", content="a"),
+                    tool("write_file", path="src/b.txt", content="b"))
+        self.session.send("go")
+        self.assertEqual(len(self.ui.requests), 1)
+        self.assertEqual(self.session.settings.rules["allow"], {"edit": ["src/"]})
+
+    def test_no_lasting_choices_after_a_web_page(self):
+        self.session.web_read = True
+        self.ui.answers = [False]
+        self.run_commands("echo one")
+        self.assertEqual(self.ui.requests[0]["grants"], [])
+
+    def test_menu_enter_alone_refuses(self):
+        options = [("y", "Yes"), ("s", "Session"), ("n", "No")]
+
+        def pick(*presses):
+            presses = list(presses)
+            return ui.pick(mock.Mock(read=lambda: presses.pop(0)), options, lambda selected: None)
+
+        self.assertEqual(pick("enter"), "n")
+        self.assertEqual(pick("up", "enter"), "s")
+        self.assertEqual(pick("down", "enter"), "y")
+        self.assertEqual(pick(("char", "x"), ("char", "S")), "s")
+        self.assertEqual(pick("up", "esc"), "n")
 
 
 class PageTextTests(unittest.TestCase):

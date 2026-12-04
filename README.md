@@ -154,8 +154,8 @@ The line under the box shows the mode, thinking, model and how full the memory i
 kept in `~/.poc-agent/history.json`. If the box misbehaves in a terminal, start with
 `POC_PLAIN=1 poc-agent` for a plain prompt.
 
- Every edit is shown as a diff: `y` accepts, Enter rejects,
-`a` accepts this and all later edits. Every shell command asks first. Ctrl+C stops the agent.
+Every edit is shown as a diff, and edits and commands ask first (see Permissions). Ctrl+C stops
+the agent.
 
 | Command | Does |
 | --- | --- |
@@ -204,10 +204,10 @@ agent to fix, up to three times.
 
 ### Running without being asked
 
-Two things skip the approval question: the check command, and commands you answered with `a`
-("always allow in this project"), which must match exactly, including keyboard input. Both run the
-project's code, which the agent may have edited, so **when edits are auto-accepted you are asked
-anyway**. These settings live in `~/.poc-agent/projects/`, outside your project.
+Two things skip the approval question: the check command, and commands your permissions allow (see
+Permissions). Both run the project's code,
+which the agent may have edited, so **when edits are auto-accepted you are asked anyway**. These
+settings live in `~/.poc-agent/projects/`, outside your project.
 
 ### Project settings
 
@@ -244,8 +244,20 @@ in `AGENTS.md`, and your private choices stay in `~/.poc-agent/`.
 
 ### Permissions
 
-By default the agent asks before every edit, command and web address. `/permissions` lists the
-rules of the current project and changes them:
+By default the agent asks before every edit, command and web address, with a menu: move with the
+arrows and press Enter, or press the letter. **No** is selected at first.
+
+| At a prompt for | Choices besides *once* and *no* |
+| --- | --- |
+| A command | `s` allow this kind (such as all `python` commands) for this session; `a` always in this project; `e` always, only this exact command |
+| An edit | `s` all edits for this session; `a` always edits in that folder |
+| A web page | `s` that site for this session; `a` always in this project |
+
+*Session* means until you leave or type `/new`; it is never saved. *Always* is stored per project.
+Commands that delete, move, download or start another shell, pipes and redirects, and commands
+with keyboard input can only be allowed exactly as written.
+
+`/permissions` lists the rules of the current project and changes them:
 
 ```
 /permissions allow run javac *
@@ -257,7 +269,7 @@ rules of the current project and changes them:
 
 | Rule | Effect |
 | --- | --- |
-| `allow run <pattern>` | Matching commands run unasked (also what answering `a` adds, for that exact command) |
+| `allow run <pattern>` | Matching commands run unasked (also what the prompt's `a` and `e` add) |
 | `allow edit <pattern>` | Edits to matching files are applied unasked; the diff is still shown |
 | `allow web <site>` | That site's pages are fetched unasked, unless the address has a `?query` |
 | `deny run\|edit\|read\|web <pattern>` | Never done, and not asked |

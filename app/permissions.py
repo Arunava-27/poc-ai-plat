@@ -12,11 +12,66 @@ KINDS = {"allow": ("run", "edit", "web"), "deny": ("run", "edit", "read", "web")
 # anything that lets one command start another, redirect or expand, in sh, bash or cmd.exe
 SHELL_SYNTAX = re.compile(r"[;&|<>`$()%^!\r\n]")
 
+# too easy to do damage with to offer "all of these" at the click of a key
+NO_FAMILY = {"rm", "rmdir", "del", "erase", "rd", "format", "mkfs", "dd", "mv", "move", "sudo", "su", "doas",
+             "chmod", "chown", "kill", "taskkill", "shutdown", "reboot", "powershell", "pwsh", "cmd", "bash",
+             "sh", "zsh", "eval", "exec", "env", "xargs", "find", "curl", "wget", "ssh", "scp"}
+# programs whose first argument says what they do, so that is part of the family
+SUBCOMMANDS = {"git", "npm", "pnpm", "yarn", "pip", "pip3", "docker", "kubectl", "cargo", "go", "dotnet", "gh"}
+RUNS_CODE = re.compile(r"(python[\d.]*|py|node|java|ruby|perl|php)$")
+
+
+def program(token):
+    return token.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+
+
+def steps(command):
+    """The commands joined by &&, or None if the shell would do anything else with the text."""
+    if "\n" in command or "\r" in command:
+        return None
+    parts = [" ".join(p.split()) for p in command.split("&&")]
+    return parts if all(p and not SHELL_SYNTAX.search(p) for p in parts) else None
+
+
+def family(command):
+    """The rule that covers commands like this single one, such as "javac *". None if too broad."""
+    tokens = command.split()
+    name = program(tokens[0])
+    if "=" in tokens[0] or name in NO_FAMILY:
+        return None
+    head = tokens[:1]
+    if name in SUBCOMMANDS:
+        if len(tokens) < 2 or tokens[1].startswith("-"):
+            return None
+        head = tokens[:2]
+    elif re.fullmatch(r"python[\d.]*|py", name) and tokens[1:2] == ["-m"] and len(tokens) > 2:
+        head = tokens[:3]
+    if any(c in part for part in head for c in "*?[]\"'"):
+        return None
+    return " ".join(head) + " *"
+
+
+def families(command, typed):
+    """The rules that together would cover this command, or [] if only the exact text can be allowed."""
+    parts = None if typed else steps(command)
+    found = [family(p) for p in parts or []]
+    return list(dict.fromkeys(found)) if found and all(found) else []
+
+
+def runs_any_code(patterns):
+    return any(RUNS_CODE.match(program(p.split()[0])) and len(p.split()) == 2 for p in patterns)
+
 
 def pieces(command):
     """The command and each part of it that a shell would run on its own."""
     parts = re.split(r"[;&|\r\n()`]+", command)
     return [" ".join(p.split()) for p in [command] + parts if p.strip()]
+
+
+def covers(pattern, command):
+    """An allow rule against one command. "javac *" covers plain "javac" as well."""
+    pattern = " ".join(pattern.split())
+    return fnmatch.fnmatchcase(command, pattern) or (pattern.endswith(" *") and command == pattern[:-2])
 
 
 def command_matches(pattern, command):
@@ -40,9 +95,15 @@ def host_matches(pattern, host):
     return host == pattern or (pattern.startswith("*.") and host.endswith(pattern[1:]))
 
 
+def no_grants():
+    """What has been allowed until the program ends or a new conversation starts. Never saved."""
+    return {"exact": [], "run": [], "edit": [], "web": []}
+
+
 class Permissions:
-    def __init__(self, settings, project):
+    def __init__(self, settings, project, granted=None):
         self.settings, self.project = settings, project
+        self.granted = no_grants() if granted is None else granted
 
     def _own(self, effect, kind):
         return self.settings.rules[effect].get(kind, [])
@@ -65,22 +126,25 @@ class Permissions:
         host = urllib.parse.urlsplit(url).hostname or ""
         return next((r for r in self._denials("web") if host_matches(r, host)), None)
 
+    def _allowing(self, kind):
+        return self._own("allow", kind) + self.granted[kind]
+
     def allows_command(self, command, typed):
-        if self.settings.is_allowed(command, typed):
+        if self.settings.is_allowed(command, typed) or [command, typed] in self.granted["exact"]:
             return True
-        # a pattern never covers keyboard input, or a command that can chain or redirect
-        if typed or SHELL_SYNTAX.search(command):
-            return False
-        plain = " ".join(command.split())
-        return any(fnmatch.fnmatchcase(plain, " ".join(r.split())) for r in self._own("allow", "run"))
+        # a pattern never covers keyboard input, or anything beyond commands joined by &&
+        parts = None if typed else steps(command)
+        return bool(parts) and all(
+            self.settings.is_allowed(part, "") or any(covers(r, part) for r in self._allowing("run"))
+            for part in parts)
 
     def allows_edit(self, path):
-        return any(path_matches(r, path, False) for r in self._own("allow", "edit"))
+        return any(path_matches(r, path, False) for r in self._allowing("edit"))
 
     def allows_url(self, url):
         parts = urllib.parse.urlsplit(url)
         # a query string could carry your data out, so it is always shown to you
-        return not parts.query and any(host_matches(r, parts.hostname or "") for r in self._own("allow", "web"))
+        return not parts.query and any(host_matches(r, parts.hostname or "") for r in self._allowing("web"))
 
     def entries(self):
         """Every rule as (effect, kind, pattern, where it is kept), in the order shown to the user."""
@@ -90,6 +154,9 @@ class Permissions:
             found += [(effect, kind, rule, "yours") for kind in kinds for rule in self._own(effect, kind)]
         shared = self.project.values.get("deny", {})
         found += [("deny", kind, rule, "shared") for kind in KINDS["deny"] for rule in shared.get(kind, [])]
+        found += [("allow", "run", command + (f"   (typed: {typed!r})" if typed else ""), "session-exact")
+                  for command, typed in self.granted["exact"]]
+        found += [("allow", kind, rule, "session") for kind in KINDS["allow"] for rule in self.granted[kind]]
         return found
 
     @staticmethod
@@ -137,6 +204,13 @@ class Permissions:
         if not 1 <= number <= len(entries):
             raise ValueError("No rule has that number.")
         effect, kind, pattern, where = entries[number - 1]
+        if where == "session":
+            self.granted[kind].remove(pattern)
+            return entries[number - 1]
+        if where == "session-exact":
+            before = sum(e[3] != "session-exact" for e in entries[:number - 1])
+            del self.granted["exact"][number - 1 - before]
+            return entries[number - 1]
         if where == "exact":
             del self.settings.allowed[number - 1]
         elif where == "yours":
@@ -153,4 +227,6 @@ class Permissions:
         """Remove your own rules. Shared ones stay."""
         self.settings.allowed = []
         self.settings.rules = {"allow": {}, "deny": {}}
+        for granted in self.granted.values():
+            granted.clear()
         self.settings.save()

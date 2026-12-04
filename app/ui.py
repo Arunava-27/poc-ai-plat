@@ -250,6 +250,71 @@ def ask(question, lower=True):
     return answer.lower() if lower else answer
 
 
+def pick(source, options, draw):
+    """Move through (key, label) options with the arrows. Returns the chosen key.
+
+    The last option is the refusal. It is selected at the start and is what Esc gives, so that
+    Enter alone never allows anything. Pressing an option's letter chooses it at once."""
+    selected = len(options) - 1
+    while True:
+        draw(selected)
+        key = source.read()
+        if key in ("up", "shift-tab"):
+            selected = (selected - 1) % len(options)
+        elif key in ("down", "tab"):
+            selected = (selected + 1) % len(options)
+        elif key in ("enter", "newline"):
+            return options[selected][0]
+        elif key == "esc":
+            return options[-1][0]
+        elif key == "ctrl-c":
+            print()
+            raise KeyboardInterrupt
+        elif isinstance(key, tuple) and key[0] == "char":
+            for letter, _ in options:
+                if key[1].lower() == letter:
+                    return letter
+
+
+def option_line(letter, label, chosen):
+    room = width() - 10
+    if len(label) > room:
+        label = label[:room - 1] + "~"
+    mark = style(SYM["prompt"], "accent") if chosen else " "
+    return f"  {mark} {style(letter, 'accent')}  {style(clean(label), 'bold' if chosen else 'dim')}"
+
+
+def choose(question, options):
+    """A short menu. Returns the key of the chosen (key, label); the last one if in doubt."""
+    print(style(question, "bold"))
+    if key_by_key():
+        try:
+            with keys.reader() as source:
+                source.flush()
+                drawn = [False]
+
+                def draw(selected):
+                    if drawn[0]:
+                        sys.stdout.write(f"\033[{len(options)}A")
+                    for number, (letter, label) in enumerate(options):
+                        sys.stdout.write("\r\033[2K" + option_line(letter, label, number == selected) + "\n")
+                    sys.stdout.flush()
+                    drawn[0] = True
+
+                chosen = pick(source, options, draw)
+                draw([letter for letter, _ in options].index(chosen))
+                return chosen
+        except EOFError:
+            return options[-1][0]
+        except OSError:
+            keys.repair()
+    for letter, label in options:
+        print(option_line(letter, label, False))
+    answer = ask("Your choice (then Enter): ")
+    answer = "y" if answer == "yes" else answer
+    return answer if answer in [letter for letter, _ in options] else options[-1][0]
+
+
 def read_prompt():
     mark = SYM["prompt"] + " "
     if COLOR:
@@ -407,18 +472,14 @@ class TerminalUI:
                 web = web or "This file changes how the agent behaves in this project."
             if web:
                 print(paint(web, "yellow"))
-            every = "" if web else "  [a] yes to all edits"
-            answer = ask(style(f"Apply?  [y] yes  [N] no{every} (then Enter): ", "bold"))
-            if answer == "a" and every:
-                self.session.auto_accept = True
-                return True
+            question, once = "Apply this change?", "Yes, apply it once"
         elif request["type"] == "fetch":
             title = ("The page redirects to another site" if request.get("redirect")
                      else "The agent wants to fetch a web page")
             print("\n" + style(SYM["dot"], "yellow") + " " + style(title, "bold"))
             print(box([(request["url"], None)], "yellow"))
             print(paint("Everything in the address is sent to that site.", "dim"))
-            answer = ask(style("Fetch it?  [y] yes  [N] no (then Enter): ", "bold"))
+            question, once = "Fetch it?", "Yes, fetch it once"
         else:
             print("\n" + style(SYM["dot"], "yellow") + " " + style("The agent wants to run a command", "bold"))
             lines = [(line, None) for line in request["command"].split("\n")]
@@ -426,14 +487,15 @@ class TerminalUI:
                 lines.append(("with this typed into it:", "dim"))
                 lines += [("  " + line, "cyan") for line in request["input"].rstrip("\n").split("\n")]
             print(box(lines, "yellow"))
+            if request.get("unreviewed"):
+                web = "Asking because edits are being applied without your review."
             for note in (request.get("note"), web):
                 if note:
                     print(paint(note, "dim"))
-            always = "  [a] always allow in this project" if request.get("can_allow") else ""
-            answer = ask(style(f"Run it?  [y] yes  [N] no{always}: ", "bold"))
-            if answer == "a" and always:
-                return "always"
-        return answer in ("y", "yes")
+            question, once = "Run it?", "Yes, run it once"
+        options = [("y", once), *request.get("grants", []), ("n", "No")]
+        answer = choose(question, options)
+        return True if answer == "y" else False if answer == "n" else answer
 
     def banner(self, folder, model, connected, branch):
         """Two lines: what this is and whether the model answers, then where we are."""

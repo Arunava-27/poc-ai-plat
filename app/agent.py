@@ -2,10 +2,11 @@
 import json
 import platform
 import re
+import urllib.parse
 
 from . import project, tools, web
 from .llm import LLMError
-from .permissions import Permissions
+from .permissions import Permissions, families, no_grants, runs_any_code
 from .settings import ProjectSettings
 
 MAX_STEPS = 25
@@ -73,6 +74,7 @@ class Session:
 
     def reset(self):
         """Start a new conversation."""
+        self.granted = no_grants()  # allowed "for this session"
         # once a web page is in the conversation, nothing is changed or run without asking
         self.web_read, self.pages = False, {}
         self.measured = None  # (tokens in context, history size) after the last reply
@@ -83,7 +85,7 @@ class Session:
 
     @property
     def permissions(self):
-        return Permissions(self.settings, self.project)
+        return Permissions(self.settings, self.project, self.granted)
 
     def reload_project(self):
         """Read the project's settings file again, so that edits to it take effect."""
@@ -161,7 +163,7 @@ class Session:
 
     def load(self, saved_id):
         data = self.store.load(saved_id)
-        self.measured = None
+        self.measured, self.granted = None, no_grants()
         self.web_read, self.pages = bool(data.get("web")), {}
         self.id, self.prompts, self.turns = saved_id, data["prompts"], data["turns"]
         self.messages = data["messages"]
@@ -477,11 +479,14 @@ class Session:
                 if unasked:
                     self.unreviewed = True
                     self.emit("diff", path=path, diff=diff)
-                elif not self.ui.approve({"type": "edit", "path": path, "diff": diff, "web": self.web_read,
-                                          "settings": own}):
-                    self.rejected.add(key)
-                    self.emit("tool", name=name, summary=path, status="rejected", detail="")
-                    return "The user rejected this edit. Nothing was written."
+                else:
+                    grants = [] if own or self.web_read else self._edit_grants(path)
+                    request = {"type": "edit", "path": path, "diff": diff, "web": self.web_read,
+                               "settings": own}
+                    if not self._permit(request, grants):
+                        self.rejected.add(key)
+                        self.emit("tool", name=name, summary=path, status="rejected", detail="")
+                        return "The user rejected this edit. Nothing was written."
                 self.ws.apply_edit(full, before, after)
                 if not (self.turns and self.turns[-1] is edits):
                     self.turns.append(edits)  # recorded at once, so a saved session can undo it
@@ -505,17 +510,12 @@ class Session:
                 if trusting and self.permissions.allows_command(command, typed):
                     self.emit("info", text="Allowed by your permissions, so it runs without asking.")
                 else:
-                    answer = self.ui.approve({"type": "command", "command": command, "input": typed,
-                                              "can_allow": trusting, "web": self.web_read})
-                    if not answer:
+                    request = {"type": "command", "command": command, "input": typed, "web": self.web_read,
+                               "unreviewed": not trusting and not self.web_read}
+                    if not self._permit(request, self._command_grants(command, typed) if trusting else []):
                         self.rejected.add(key)
                         self.emit("tool", name=name, summary=command, status="rejected", detail="")
                         return "The user rejected this command. It was not run."
-                    if answer == "always":
-                        try:
-                            self.settings.allow(command, typed)
-                        except OSError as e:
-                            self.emit("error", text=f"Could not remember that command: {e}")
                 self.ui.thinking("running command")
                 result = self.ws.run_command(command, input=typed)
                 if not result.startswith("exit code 0\n"):
@@ -542,6 +542,61 @@ class Session:
         except (tools.ToolError, OSError, ValueError, TypeError) as e:
             return self._failed(name, str(e))
 
+    def _permit(self, request, grants):
+        """Ask the user. grants are the ways of not being asked again: (key, label, apply)."""
+        request["grants"] = [(key, label) for key, label, _ in grants]
+        answer = self.ui.approve(request)
+        for key, label, apply in grants:
+            if answer == key:
+                try:
+                    apply()
+                    self.emit("info", text=f"Noted: {label}. /permissions lists and removes what you allowed.")
+                except (OSError, ValueError) as e:
+                    self.emit("error", text=f"Allowed this once, but could not remember it: {e}")
+                return True
+        return answer is True
+
+    def _command_grants(self, command, typed):
+        exact = [command, typed]
+        rules = families(command, typed)
+        if rules:
+            what = "all " + " and ".join(f"'{r[:-2]}'" for r in rules) + " commands"
+            if runs_any_code(rules):
+                what += " (any code)"
+            session = lambda: self.granted["run"].extend(r for r in rules if r not in self.granted["run"])
+            always = lambda: [self.permissions.add("allow", "run", r) for r in rules]
+        else:
+            what = "this exact command"
+            session = lambda: self.granted["exact"].append(exact)
+            always = lambda: self.settings.allow(command, typed)
+        grants = [("s", f"Allow {what} for this session", session),
+                  ("a", f"Always allow {what} in this project", always)]
+        if rules:
+            grants.append(("e", "Always allow only this exact command", lambda: self.settings.allow(command, typed)))
+        return grants
+
+    def _edit_grants(self, path):
+        folder = path.rsplit("/", 1)[0] + "/" if "/" in path else ""
+        target = folder or path
+        if any(c in target for c in "*?["):
+            return [("s", "Allow all edits for this session", self._accept_all)]
+        what = f"edits in {folder}" if folder else f"edits to files named {path}"
+        return [("s", "Allow all edits for this session", self._accept_all),
+                ("a", f"Always allow {what} in this project",
+                 lambda: self.permissions.add("allow", "edit", target))]
+
+    def _accept_all(self):
+        self.auto_accept = True
+
+    def _web_grants(self, url):
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        if parts.query or not re.fullmatch(r"[A-Za-z0-9.-]+", host):
+            return []  # such an address is always shown
+        return [("s", f"Allow pages from {host} for this session", lambda: self.granted["web"].append(host)),
+                ("a", f"Always allow pages from {host} in this project",
+                 lambda: self.permissions.add("allow", "web", host))]
+
     def _fetch_page(self, address, start):
         try:
             url = web.tidy_url(address)
@@ -557,7 +612,9 @@ class Session:
                 self.rejected.add(key)
                 self.emit("tool", name="fetch_page", summary=url, status="denied", detail=f"rule: {rule}")
                 return f"Not fetched: a permission rule denies that site ({rule})."
-            if not (self.permissions.allows_url(url) or self.ui.approve({"type": "fetch", "url": url})):
+            allowed = self.permissions.allows_url(url) or self._permit(
+                {"type": "fetch", "url": url}, self._web_grants(url))
+            if not allowed:
                 self.rejected.add(key)
                 self.emit("tool", name="fetch_page", summary=url, status="rejected", detail="")
                 return "The user rejected fetching this address."

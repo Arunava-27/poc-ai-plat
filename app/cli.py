@@ -268,7 +268,8 @@ def permissions_command(session, rest):
 def show_permissions(session):
     entries = session.permissions.entries()
     for number, (effect, kind, pattern, where) in enumerate(entries, 1):
-        note = {"exact": "this exact command", "yours": "yours", "shared": project.NAME}[where]
+        note = {"exact": "this exact command", "yours": "yours", "shared": project.NAME,
+                "session": "this session only", "session-exact": "this session only"}[where]
         print(f"  {number:>2}  " + paint(f"{effect:<6}", "green" if effect == "allow" else "red")
               + f"{kind:<5} {clean(pattern):<34} " + paint(note, "dim"))
     if not entries:
