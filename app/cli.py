@@ -9,50 +9,43 @@ import sys
 import time
 from pathlib import Path
 
-from . import gitops
-from .agent import Session
+from . import editor, gitops
+from .agent import AUTOCOMPACT, MODES, Session
+from .complete import COMMANDS, Completer
 from .llm import LLMClient, LLMError
+from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore
 from .tools import bash_override, clip
-from .ui import SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
+from .ui import COLOR, SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
+from .usage import bar, count, describe, read_log, since, totals
 
-HELP = """Type what you want built or changed.
+KEYS = """
+In the input box:
+  /                 shows the commands, @ shows files and folders
+  up / down         choose in a list, otherwise move a line or recall earlier input
+  Tab / Enter       take the choice (Tab keeps editing, Enter also runs simple commands)
+  Esc               close a list
+  Shift+Tab         switch mode: ask before edits, auto-accept edits, plan first
+  Ctrl+T            switch thinking: on, hidden, off
+  Alt+Enter, Ctrl+J new line (or end a line with \\)
+  Ctrl+C            clear the input; stops the agent while it works
+  Ctrl+D            quit
 
-  /plan <request>    agree on numbered steps first, then do them one by one
-  /plan on|off       plan every request
-  /check <command>   run this after the agent's edits; failures go back to the agent
-  /check [now|off]   show, run or remove the check command
-  /allowed [clear]   commands that run here without asking (/allowed remove <n>)
-  /model [n|name]    list the models on the server, or switch
-  /compact           summarise the conversation to free up context
+Mention a file or folder as @path to attach it. Instructions in AGENTS.md are always followed."""
 
-  /status            changed files (* = edited by the agent)
-  /diff [file]       show uncommitted changes
-  /commit [message]  commit the files the agent edited (no message: the model drafts one)
-  /commit-all [msg]  commit every changed file in this folder
-  /branch [name]     list branches, or switch to one (created if new)
-  /merge <branch>    merge a branch into the current one
-  /log               recent commits
-  /undo              revert the agent's edits from its last turn
-  /auto on|off       accept edits without asking (commands always ask)
-  /init              make this folder a git repository
-  /think on|hidden|off   show the model's thinking, hide it, or turn it off (faster)
-  /new               start a fresh conversation
-  /sessions          saved conversations for this folder
-  /resume [n]        continue a saved conversation (default: the latest)
-  /doctor            check the model server, git and settings
-  /requests [n]      recent model requests: time, duration, tokens, errors
-  /help              this text
-  /exit              quit (or Ctrl+D; on Windows Ctrl+Z then Enter)
+HELP = "Type what you want built or changed.\n\n" + "\n".join(
+    f"  {(name + ' ' + args).strip():<28} {about}" for name, args, about, _ in COMMANDS) + "\n" + KEYS
 
-Mention a file as @path to attach it. Instructions in AGENTS.md are always followed.
-Ctrl+C stops the agent while it works."""
+MODE_NAMES = {"ask": "ask before edits", "auto": "auto-accept edits", "plan": "plan first"}
+THINKING = ("on", "hidden", "off")
 
 LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
 SESSIONS_PATH = Path.home() / ".poc-agent" / "sessions"
 PROJECTS_PATH = Path.home() / ".poc-agent" / "projects"
 CONFIG_PATH = Path.home() / ".poc-agent" / "config.json"
+HISTORY_PATH = Path.home() / ".poc-agent" / "history.json"
+HISTORY_KEPT = 200
 DEFAULT_MODEL = "qwen3.5:9b"
 
 
@@ -199,11 +192,50 @@ def model_command(session, choice):
         print(paint(f"{choice} cannot use tools, so the agent could not work with it.", "red"))
         return
     client.model = choice
-    try:
-        write_json(CONFIG_PATH, {**read_json(CONFIG_PATH), "model": choice})
-    except OSError:
-        pass  # the switch still holds for this run
+    session.measured = None
+    remember("model", choice)
     print(paint(f"Now using {choice}. The first reply is slower while it loads.", "green"))
+
+
+def remember(key, value):
+    try:
+        write_json(CONFIG_PATH, {**read_json(CONFIG_PATH), key: value})
+    except OSError:
+        pass  # the choice still holds for this run
+
+
+def autocompact_command(session, rest):
+    if rest in ("on", "off") or (rest.rstrip("%").isdigit() and 30 <= int(rest.rstrip("%")) <= 90):
+        session.autocompact = 0 if rest == "off" else AUTOCOMPACT if rest == "on" else int(rest.rstrip("%"))
+        remember("autocompact", session.autocompact)
+    elif rest:
+        print("Use /autocompact on, off, or a percentage from 30 to 90.")
+        return
+    print(f"Summarises automatically when memory reaches {session.autocompact}%." if session.autocompact
+          else "Automatic summarising is off. Old tool results are dropped when memory is full.")
+
+
+def show_usage(session):
+    def row(label, text):
+        print(f"  {label:<14}{clean(text)}")
+
+    share = session.memory()
+    row("memory", f"[{bar(share)}] {share:.0%}")
+    row("", f"summarised automatically at {session.autocompact}%" if session.autocompact
+        else "automatic summarising is off")
+    row("context", f"about {session.tokens():,} of {session.context:,} tokens")
+    row("this session", describe(session.client.history))
+    logged = read_log(LOG_PATH)
+    row("today", describe(since(logged, 1)))
+    week = since(logged, 7)
+    row("last 7 days", describe(week))
+    for model in sorted({r["model"] for r in week if r.get("model")}):
+        t = totals([r for r in week if r.get("model") == model])
+        row("", f"{model}: {count(t['requests'])}, {t['written']:,} tokens written")
+    loaded = session.client.loaded_models()
+    if loaded is not None:
+        row("server", ", ".join(f"{m.get('name')} loaded, {gpu_share(m)}% on GPU" for m in loaded)
+            or "no model loaded")
 
 
 def command(session, line):
@@ -253,6 +285,15 @@ def command(session, line):
         model_command(session, rest)
     elif name == "/compact":
         session.compact()
+    elif name == "/autocompact":
+        autocompact_command(session, rest)
+    elif name == "/usage":
+        show_usage(session)
+    elif name == "/mode" and rest in MODES:
+        session.mode = rest
+        print("Mode: " + MODE_NAMES[rest])
+    elif name == "/mode":
+        print(f"Mode: {MODE_NAMES[session.mode]}. Use /mode ask, /mode auto or /mode plan.")
     elif name == "/log":
         require_repo(root)
         entries = gitops.log(root)
@@ -377,21 +418,77 @@ def show_requests(count):
               + f" {r['seconds']:>6}s  {clean(detail[:200])}")
 
 
-def turn_summary(client, first, seconds, context):
-    """One line after each turn: how long it took and how full the model's context is."""
-    records = client.history[first:]
+def turn_summary(session, first, seconds):
+    """One line after each turn: how long it took and how full the memory is."""
+    records = session.client.history[first:]
     if not records:
         return
-    used = max(r.get("prompt_tokens", 0) for r in records)
     text = f"{seconds:.0f}s, {len(records)} model request(s)"
     written = sum(r.get("reply_tokens", 0) for r in records)
     if written:
         text += f", {written} tokens written"
-    if used:
-        text += f", context {used / context:.0%} full"
+    share = session.memory()
+    text += f", memory {share:.0%}"
     print("\n" + paint(text, "dim"))
-    if used > 0.85 * context:
-        print(paint("The context is nearly full. Use /new before the next task.", "yellow"))
+    if share > 0.9 and not session.autocompact:
+        print(paint("Memory is nearly full. Use /compact, or /new for a new task.", "yellow"))
+
+
+def status_line(session):
+    return (f"{MODE_NAMES[session.mode]} (Shift+Tab)  |  thinking {session.think} (Ctrl+T)  |  "
+            f"{session.client.model}  |  memory {session.memory():.0%}")
+
+
+class Prompt:
+    """Reads what the user types: the input box in a real terminal, a plain prompt otherwise."""
+
+    def __init__(self, session):
+        self.session = session
+        self.boxed = (sys.stdin.isatty() and sys.stdout.isatty() and COLOR
+                      and "POC_PLAIN" not in os.environ)
+        self.cache = {}
+        self.completer = Completer(session.ws.root, self._branches, self._models)
+        saved = read_json(HISTORY_PATH).get("inputs")
+        self.history = [str(i) for i in saved] if isinstance(saved, list) else []
+
+    def _cached(self, key, fetch):
+        if key not in self.cache:
+            try:
+                self.cache[key] = fetch()
+            except (gitops.GitError, LLMError, OSError):
+                self.cache[key] = []
+        return self.cache[key]
+
+    def _branches(self):
+        return self._cached("branches", lambda: gitops.branches(self.session.ws.root))
+
+    def _models(self):
+        return self._cached("models", self.session.client.list_models)
+
+    def _next_thinking(self):
+        self.session.think = THINKING[(THINKING.index(self.session.think) + 1) % len(THINKING)]
+
+    def read(self):
+        if not self.boxed:
+            return read_prompt()
+        self.cache.clear()
+        self.completer.forget()
+        box = editor.Editor(self.completer, self.history, lambda: status_line(self.session),
+                            {"shift-tab": self.session.next_mode, "ctrl-t": self._next_thinking})
+        try:
+            line = editor.read(box)
+        except OSError as e:
+            self.boxed = False
+            print(paint(f"The input box does not work in this terminal ({e}); using a plain prompt.",
+                        "yellow"))
+            return read_prompt()
+        if line and self.history[-1:] != [line]:
+            self.history = (self.history + [line])[-HISTORY_KEPT:]
+            try:
+                write_json(HISTORY_PATH, {"inputs": self.history})
+            except OSError:
+                pass
+        return line
 
 
 def main(argv=None):
@@ -420,7 +517,11 @@ def main(argv=None):
     ui = TerminalUI()
     session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()),
                                    ProjectSettings(PROJECTS_PATH, root.resolve()))
+    session.context = args.context
     session.budget = int(args.context * 2.2)  # characters of history that fit beside a reply
+    saved = read_json(CONFIG_PATH).get("autocompact")
+    if isinstance(saved, int):
+        session.autocompact = saved
     session.auto_accept = args.auto_accept
     session.think = args.think
 
@@ -444,9 +545,10 @@ def main(argv=None):
     except OSError as e:
         print(paint(f"Error: {e}", "red"))
 
+    prompt = Prompt(session)
     while True:
         try:
-            line = read_prompt()
+            line = prompt.read()
         except EOFError:
             print()
             return
@@ -461,11 +563,11 @@ def main(argv=None):
                 if not command(session, line):
                     return
                 if line.startswith("/plan "):
-                    turn_summary(client, first, time.monotonic() - began, args.context)
+                    turn_summary(session, first, time.monotonic() - began)
             else:
                 first, began = len(client.history), time.monotonic()
                 (session.plan if session.plan_mode else session.send)(line)
-                turn_summary(client, first, time.monotonic() - began, args.context)
+                turn_summary(session, first, time.monotonic() - began)
         except KeyboardInterrupt:
             print()
         except (gitops.GitError, OSError) as e:

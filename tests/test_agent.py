@@ -4,14 +4,16 @@ import json
 import tempfile
 import threading
 import os
+import re
 import subprocess
 import sys
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import bench, cli, gitops, monitor, tools, tunnel, ui
+from app import bench, cli, complete, editor, gitops, keys, monitor, tools, tunnel, ui, usage
 from app.agent import Session, numbered_lines, plan_steps
 from app.llm import LLMClient, LLMError, normalise
 from app.settings import ProjectSettings
@@ -510,6 +512,136 @@ class BashTests(Base):
         done = subprocess.run(["bash", str(launcher), "--help"], capture_output=True, text=True, cwd=self.root)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assertIn("--status", done.stdout)
+
+
+def typed(box, *presses):
+    """Press keys; a plain string that is not a key name is typed letter by letter."""
+    names = set(keys.CTRL.values()) | set(keys.SEQUENCES.values()) | {"esc"}
+    done = None
+    for press in presses:
+        for key in [press] if press in names else [("char", c) for c in press]:
+            done = box.key(key)
+    return done
+
+
+class KeyTests(unittest.TestCase):
+    def decode(self, data):
+        chars = list(data)
+        return keys.decode(lambda wait: chars.pop(0) if chars else "")
+
+    def test_terminal_sequences(self):
+        for data, name in (("\x1b[A", "up"), ("\x1b[Z", "shift-tab"), ("\x1b", "esc"), ("\x1b\r", "newline"),
+                           ("\x1b[3~", "delete"), ("\r", "enter"), ("x", ("char", "x"))):
+            self.assertEqual(self.decode(data), name, repr(data))
+        self.assertEqual(self.decode("\x1b[200~a\rb\x1b[201~"), ("paste", "a\rb"))
+
+    def test_windows_keys(self):
+        self.assertEqual(keys.windows_key(9, "\t", 0), "tab")
+        self.assertEqual(keys.windows_key(9, "\t", keys.SHIFT), "shift-tab")
+        self.assertEqual(keys.windows_key(38, "", 0), "up")
+        self.assertEqual(keys.windows_key(67, "\x03", 8), "ctrl-c")
+        self.assertEqual(keys.windows_key(81, "@", 9), ("char", "@"))  # AltGr
+        self.assertIsNone(keys.windows_key(16, "", keys.SHIFT))
+
+
+class InputTests(Base):
+    def setUp(self):
+        super().setUp()
+        (self.root / "src").mkdir()
+        (self.root / "src" / "main.py").write_text("print(1)\n")
+        (self.root / "my notes.txt").write_text("hi\n")
+        (self.root / "readme.md").write_text("x\n")
+        self.box = editor.Editor(complete.Completer(self.root), ["earlier"])
+
+    def labels(self):
+        return [i.label for i in self.box.items]
+
+    def test_command_menu(self):
+        typed(self.box, "/")
+        self.assertEqual(len(self.box.items), len(complete.COMMANDS))
+        typed(self.box, "co")
+        self.assertEqual(self.labels(), ["/compact", "/commit", "/commit-all"])
+        self.assertEqual(typed(self.box, "down", "enter"), "/commit")
+
+    def test_exact_command_and_arguments(self):
+        self.assertEqual(typed(self.box, "/auto", "tab", "of", "enter"), "/auto off")
+        self.box.text, self.box.cursor = "", 0
+        self.assertIsNone(typed(self.box, "/pl", "enter"))  # needs a request, so it waits
+        self.assertEqual(self.box.text, "/plan ")
+        self.assertEqual(typed(self.box, "add a page", "enter"), "/plan add a page")
+        self.box.text, self.box.cursor = "", 0
+        self.assertEqual(typed(self.box, "/model ", "enter"), "/model ")
+
+    def test_files_and_folders(self):
+        typed(self.box, "see @")
+        self.assertEqual(self.labels(), ["src/", "my notes.txt", "readme.md"])
+        typed(self.box, "enter")  # into the folder
+        self.assertEqual((self.box.text, self.labels()), ("see @src/", ["src/main.py"]))
+        typed(self.box, "enter")
+        self.assertEqual(self.box.text, "see @src/main.py ")
+        typed(self.box, "and @mai")  # found in a sub-folder by name
+        self.assertEqual(self.labels(), ["src/main.py"])
+        typed(self.box, "ctrl-w", "@my", "tab")
+        self.assertTrue(self.box.text.endswith('@"my notes.txt" '), self.box.text)
+
+    def test_mentions_attach_folders_and_quoted_names(self):
+        session = Session(self.root, None, ScriptedUI())
+        sent = session.attach_mentions('look at @src/ and @"my notes.txt"')
+        self.assertIn("Files in src:\n```\nsrc/main.py", sent)
+        self.assertIn("Content of my notes.txt:\n```\nhi", sent)
+
+    def test_editing_history_and_paste(self):
+        typed(self.box, "new", "up")
+        self.assertEqual(self.box.text, "earlier")
+        typed(self.box, "down")
+        self.assertEqual(self.box.text, "new")
+        self.box.key(("paste", " a\r\n\tb\x1b"))
+        self.assertEqual(self.box.text, "new a\n    b")
+        typed(self.box, "up", "home", ">")
+        self.assertEqual(self.box.text, ">new a\n    b")
+        self.assertEqual(typed(self.box, "enter"), ">new a\n    b")
+
+    def test_every_line_fits_the_terminal(self):
+        self.box.status = lambda: "s" * 300
+        for text in ("", "x" * 500, "\u4f60" * 100, "a\n" * 60, "/", "@"):
+            self.box.text, self.box.cursor = text, len(text)
+            self.box.refresh()
+            lines, row, column = self.box.render(40, 20)
+            plain = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
+            self.assertTrue(all(sum(map(editor.cell, line)) <= 40 for line in plain), text[:5])
+            self.assertTrue(len(lines) <= 20 and row < len(lines) and column < 40, text[:5])
+
+
+class ModeAndUsageTests(Scripted):
+    def test_modes_cycle(self):
+        seen = []
+        for _ in range(3):
+            self.session.next_mode()
+            seen.append((self.session.mode, self.session.auto_accept, self.session.plan_mode))
+        self.assertEqual(seen, [("auto", True, False), ("plan", False, True), ("ask", False, False)])
+
+    def test_compacts_in_the_middle_of_a_long_request(self):
+        (self.root / "big.txt").write_text("line of text\n" * 300)
+        self.session.budget = 3000
+        self.script(tool("read_file", path="big.txt"), ("- read the file", []), ("done", []))
+        self.session.send("read big")
+        contents = [m["content"] for m in self.session.messages]
+        self.assertIn("read the file", contents[1])
+        self.assertIn("read big", contents[3])
+        self.assertEqual(contents[-1], "done")
+
+    def test_autocompact_can_be_turned_off(self):
+        self.session.budget, self.session.autocompact = 100, 0
+        self.script(("long " * 100, []))
+        self.session.send("a")
+        self.assertFalse(self.session.should_compact())
+
+    def test_totals(self):
+        records = [{"time": "2020-01-01 10:00:00", "prompt_tokens": 5, "status": "ok", "seconds": 1},
+                   {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "reply_tokens": 7, "status": "error"}]
+        self.assertEqual(len(usage.since(records, 7)), 1)
+        self.assertEqual(usage.totals(records)["read"], 5)
+        self.assertIn("1 failed", usage.describe(records))
 
 
 class TerminalTests(unittest.TestCase):

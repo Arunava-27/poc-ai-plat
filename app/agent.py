@@ -15,7 +15,10 @@ INSTRUCTIONS_LIMIT = 4000
 ATTACH_LIMIT = 12_000  # characters of @file content per prompt
 MAX_FIXES = 3  # attempts to repair a failing check before giving up
 MAX_PLAN_STEPS = 10
-COMPACT_AT = 0.7  # share of the history budget at which old turns are summarised
+AUTOCOMPACT = 80  # percent of memory used at which the conversation is summarised
+CONTEXT = 16384  # tokens the model server keeps
+CHARS_PER_TOKEN = 3.5  # rough, for text added since the server last counted
+MODES = ("ask", "auto", "plan")
 
 PLAN_REQUEST = """
 
@@ -52,6 +55,8 @@ class Session:
         self.store = store
         self.settings = settings or ProjectSettings()
         self.budget = HISTORY_BUDGET
+        self.context = CONTEXT
+        self.autocompact = AUTOCOMPACT  # 0 turns it off
         self.auto_accept = False
         self.think = "on"  # "on" shows the reasoning, "hidden" only counts it, "off" disables it
         self.plan_mode = False  # plan every request
@@ -59,10 +64,37 @@ class Session:
 
     def reset(self):
         """Start a new conversation."""
+        self.measured = None  # (tokens in context, history size) after the last reply
         self.id = self.store.new_id() if self.store else None
         self.messages = [{"role": "system", "content": self.system_prompt()}]
         self.turns = []  # one {path: [before, after]} dict per turn that edited files
         self.prompts = []  # what the user typed, for listing and resuming
+
+    @property
+    def mode(self):
+        return "plan" if self.plan_mode else "auto" if self.auto_accept else "ask"
+
+    @mode.setter
+    def mode(self, name):
+        self.plan_mode, self.auto_accept = name == "plan", name == "auto"
+
+    def next_mode(self):
+        self.mode = MODES[(MODES.index(self.mode) + 1) % len(MODES)]
+
+    def tokens(self):
+        """About how many tokens the next request will send."""
+        if self.measured:
+            counted, size = self.measured
+            return max(0, round(counted + (self._size() - size) / CHARS_PER_TOKEN))
+        fixed = len(self.messages[0]["content"]) + len(json.dumps(tools.SPECS))
+        return round((fixed + self._size()) / CHARS_PER_TOKEN)
+
+    def memory(self):
+        """How full the conversation memory is, from 0 to 1 and beyond."""
+        return max(self._size() / self.budget, self.tokens() / (0.85 * self.context))
+
+    def should_compact(self):
+        return bool(self.autocompact) and len(self.messages) > 2 and self.memory() >= self.autocompact / 100
 
     def system_prompt(self):
         windows = platform.system() == "Windows"
@@ -96,19 +128,21 @@ class Session:
 
     def load(self, saved_id):
         data = self.store.load(saved_id)
+        self.measured = None
         self.id, self.prompts, self.turns = saved_id, data["prompts"], data["turns"]
         self.messages = data["messages"]
         self.messages[0] = {"role": "system", "content": self.system_prompt()}
         self._close_open_calls()
 
     def attach_mentions(self, prompt):
-        """Append the content of files mentioned as @path, saving the model a read."""
+        """Append what is in the files and folders mentioned as @path, saving the model a read."""
         blocks, room, seen = [], ATTACH_LIMIT, set()
-        for word in re.findall(r"(?<!\S)@(\S+)", prompt):
-            name = word.rstrip(".,;:!?)\"'")
+        for quoted, plain in re.findall(r'(?<!\S)@(?:"([^"\n]+)"?|(\S+))', prompt):
+            name = quoted or plain.rstrip(".,;:!?)\"'")
             try:
                 full = self.ws.resolve(name)
-                text = self.ws.read_text(full)
+                folder = full.is_dir() and full != self.ws.root
+                text = self.ws.list_files(name) if folder else self.ws.read_text(full)
             except (tools.ToolError, OSError, ValueError) as e:
                 if "." in name or "/" in name or "\\" in name:
                     self.emit("info", text=f"Could not attach @{name}: {e}")
@@ -122,8 +156,9 @@ class Session:
                 continue
             text = tools.clip(text, room)
             room -= len(text)
-            blocks.append(f"Content of {path}:\n```\n{text}\n```")
-            self.emit("info", text=f"Attached {path}")
+            kind = "Files in" if folder else "Content of"
+            blocks.append(f"{kind} {path}:\n```\n{text}\n```")
+            self.emit("info", text=f"Attached {path}" + ("/ (file list)" if folder else ""))
         return "\n\n".join([prompt] + blocks)
 
     def emit(self, kind, **data):
@@ -163,8 +198,9 @@ class Session:
         self.messages[0] = {"role": "system", "content": self.system_prompt()}
         # calls the user rejected, and commands that failed, during this turn
         self.rejected, self.failed, self.blocked = set(), set(), 0
+        self.compacted = False
         try:
-            if self._size() > COMPACT_AT * self.budget:
+            if self.should_compact():
                 self.compact()
             self.prompts.append(prompt)
             if work(edits) and edits:
@@ -192,11 +228,15 @@ class Session:
         text, calls = self.client.chat(self.messages, specs, on_delta=self.ui.delta,
                                        think=self.think != "off")
         on_screen = self.ui.stream_end()
+        history = getattr(self.client, "history", None)
+        used = history[-1].get("prompt_tokens", 0) if history else 0
         reply = {"role": "assistant", "content": text}
         if calls:
             reply["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
                 "name": c["name"], "arguments": c["arguments"]}} for c in calls]
         self.messages.append(reply)
+        if used:
+            self.measured = (used + history[-1].get("reply_tokens", 0), self._size())
         if text and not on_screen:
             self.emit("assistant", text=text)
         return text, calls
@@ -207,7 +247,11 @@ class Session:
 
     def _loop(self, edits):
         """Let the model work until it replies without a tool call. False if it never got there."""
-        for _ in range(MAX_STEPS):
+        for step in range(MAX_STEPS):
+            if step and not self.compacted and self.should_compact():
+                self.compacted = True  # once per request, so that it cannot go round in circles
+                self.compact(carry=next((m["content"] for m in reversed(self.messages)
+                                         if m["role"] == "user"), ""))
             text, calls = self._ask_model(tools.SPECS)
             if not calls:
                 if not text:
@@ -298,8 +342,9 @@ class Session:
                 self.emit("info", text="No file was changed, so the check was not repeated.")
                 return
 
-    def compact(self):
-        """Replace the conversation with a summary written by the model. True if it did."""
+    def compact(self, carry=""):
+        """Replace the conversation with a summary written by the model. True if it did.
+        carry is the request still being worked on, when this happens in the middle of it."""
         history = self.messages[1:]
         if not history:
             self.emit("info", text="Nothing to summarise yet.")
@@ -322,6 +367,10 @@ class Session:
             return False
         self.messages[1:] = [{"role": "user", "content": "Summary of our work so far:\n" + summary},
                              {"role": "assistant", "content": "Understood. I will continue from there."}]
+        if carry:
+            self._say("Carry on with this request. Some of it may already be done, as the summary "
+                      "says:\n" + tools.clip(carry, 4000))
+        self.measured = None
         self.emit("info", text=f"Summarised the conversation ({before:,} to {self._size():,} characters).")
         self.save()
         return True

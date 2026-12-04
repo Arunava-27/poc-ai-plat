@@ -126,7 +126,27 @@ You can also pass the folder: `poc-agent path/to/project`.
 
 ## Using it
 
-Type a request at the `>` prompt. Every edit is shown as a diff: `y` accepts, Enter rejects,
+Type a request in the input box.
+
+### The input box
+
+| Key | Does |
+| --- | --- |
+| `/` | Lists the commands as you type; arguments such as models and branches are listed too |
+| `@` | Lists files and folders; Enter on a folder goes into it, typing a name also finds it in sub-folders |
+| Up / Down | Choose in a list; otherwise move between lines or recall earlier input |
+| Tab / Enter | Take the choice. Tab keeps editing; Enter also runs commands that need nothing more |
+| Esc | Close a list |
+| Shift+Tab | Switch mode: **ask before edits** → **auto-accept edits** → **plan first** |
+| Ctrl+T | Switch thinking: on, hidden, off |
+| Alt+Enter, Ctrl+J, or `\` then Enter | New line. Pasted text keeps its lines |
+| Ctrl+C / Ctrl+D | Clear the input / quit |
+
+The line under the box shows the mode, thinking, model and how full the memory is. Recent input is
+kept in `~/.poc-agent/history.json`. If the box misbehaves in a terminal, start with
+`POC_PLAIN=1 poc-agent` for a plain prompt.
+
+ Every edit is shown as a diff: `y` accepts, Enter rejects,
 `a` accepts this and all later edits. Every shell command asks first. Ctrl+C stops the agent.
 
 | Command | Does |
@@ -135,7 +155,9 @@ Type a request at the `>` prompt. Every edit is shown as a diff: `y` accepts, En
 | `/check <command>`, `/check now\|off` | Command to run after the agent's edits |
 | `/allowed`, `/allowed remove <n>\|clear` | Commands that run in this project without asking |
 | `/model [n\|name]` | List the models on the server, or switch |
-| `/compact` | Summarise the conversation to free up context |
+| `/compact`, `/autocompact [on\|off\|30-90]` | Summarise now; set when it happens automatically |
+| `/usage` | Memory and context fill, tokens and time for this session, today and 7 days |
+| `/mode ask\|auto\|plan` | Same as Shift+Tab |
 | `/branch [name]`, `/merge <branch>` | List, create or switch branches; merge one into the current one |
 | `/status`, `/diff [file]` | Show uncommitted changes |
 | `/commit [message]` | Commit the files the agent edited; without a message the model drafts one |
@@ -179,12 +201,14 @@ anyway**. These settings live in `~/.poc-agent/projects/`, outside your project.
 
 ### Long conversations
 
-When the history nears the context limit, older conversation is replaced by a summary the model
-writes. `/compact` does it on demand. Details can get lost; use `/new` for an unrelated task.
+When memory reaches 80% (change it with `/autocompact`), older conversation is replaced by a
+summary the model writes, before a request or once in the middle of a long one. `/compact` does it
+on demand. Details can get lost; use `/new` for an unrelated task.
 
 - **Streaming:** replies appear as the model writes them. A tool call (such as writing a large
   file) arrives in one piece, so the spinner runs until it is ready.
-- **`@file`:** mention `@path/to/file` in a prompt to attach its content.
+- **`@file`:** mention `@path/to/file` to attach its content, or `@folder/` to attach its file list.
+  Names with spaces are written `@"my notes.txt"`.
 - **`AGENTS.md`:** put project rules in this file at the top of the folder (first 4000 characters
   are sent with every request).
 - **Repeats:** a call you rejected, or a command that failed with nothing changed since, is not

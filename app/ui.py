@@ -361,4 +361,4 @@ class TerminalUI:
             folder = "..." + folder[-(width() - 19):]
         print(box([("poc-agent", "accent"), (f"folder  {folder}", None),
                    (f"model   {model}  at {url}", "dim"),
-                   ("/help for commands, /doctor if something seems wrong", "dim")], "magenta"))
+                   ("/ for commands, @ for files, Shift+Tab to switch mode", "dim")], "magenta"))

@@ -88,6 +88,14 @@ class LLMClient:
         data = self._request("/models", timeout=5)
         return [m.get("id") for m in data.get("data", [])]
 
+    def loaded_models(self):
+        """What Ollama has in memory right now, or None if the server cannot say."""
+        try:
+            found = self._request("/api/ps", timeout=5, base=self.base_url.removesuffix("/v1"))
+            return found["models"] or []
+        except (LLMError, KeyError, TypeError):
+            return None
+
     def describe_models(self):
         """[{name, size, tools}] for the models on the server. size and tools are None if unknown."""
         native = self.base_url.removesuffix("/v1")  # Ollama's own API, which says more
@@ -120,7 +128,7 @@ class LLMClient:
 
     def _complete(self, payload, names, on_delta=None):
         began = time.monotonic()
-        record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "status": "error"}
+        record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "model": self.model, "status": "error"}
         try:
             if on_delta:
                 data = self._stream(payload, on_delta, record)
