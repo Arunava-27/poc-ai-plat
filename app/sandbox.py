@@ -37,13 +37,26 @@ def ask_docker(*arguments, timeout=30):
     return done.returncode == 0, (done.stdout + done.stderr).decode(errors="replace").strip()
 
 
+def capitalisations(name):
+    return sorted({"".join(letters) for letters in itertools.product(*[{c.lower(), c.upper()} for c in name])})
+
+
 def aliases(root):
-    """The other spellings of .git that reach it. A folder shared from Windows or macOS ignores case,
-    while the container sees each spelling as a separate path, which needs its own read-only mount."""
-    spellings = ["." + "".join(letters) for letters in itertools.product("gG", "iI", "tT")]
-    if not (root / ".GIT").exists():
-        return []  # case matters here; mounting these would only create empty folders
-    return [s for s in spellings if s != ".git"]
+    """The other names that reach .git. A folder shared from Windows ignores case, and Windows may give
+    .git a short name such as git~1. The container sees each name as a separate path, which needs its
+    own read-only mount. Only names that exist are returned: mounting others would create folders."""
+    git = root / ".git"
+    names = []
+    if (root / ".GIT").exists():  # case does not matter here
+        names += [n for n in capitalisations(".git") if n != ".git"]
+    for number in range(1, 5):
+        short = f"git~{number}"
+        try:
+            if os.path.samefile(root / short, git):
+                names += capitalisations(short) if names else [short]
+        except OSError:
+            pass  # there is no such name
+    return names
 
 
 def protected(root):
@@ -146,7 +159,12 @@ PROBES = (
     (".git is read-only under every capitalisation",
      "for d in .GIT .Git .giT .gIt .gIT .GiT .GIt; do "
      'if touch "$d/sandbox-probe" 2>/dev/null; then echo "writable as $d"; exit 1; fi; done'),
-    (".git is read-only under its short Windows name", "! touch git~1/sandbox-probe 2>/dev/null"),
+    (".git is read-only under its short Windows name",
+     "for d in git~1 GIT~1 Git~1; do "
+     'if touch "$d/sandbox-probe" 2>/dev/null; then echo "writable as $d"; exit 1; fi; done'),
+    (".git is read-only under other Windows spellings",
+     "for d in '.git.' '.git ' '.git::$INDEX_ALLOCATION'; do "
+     'if touch "$d/sandbox-probe" 2>/dev/null; then echo "writable as $d"; exit 1; fi; done'),
 )
 
 

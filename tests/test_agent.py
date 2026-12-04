@@ -612,17 +612,30 @@ class SandboxTests(Scripted):
         self.assertEqual(self.session.log.tasks()[0].steps[0].sandbox, "alpine")
         self.assertIn("Linux container", self.session.messages[0]["content"])
 
-    def test_every_spelling_of_git_is_mounted_where_case_is_ignored(self):
-        def targets():
-            run = sandbox.Sandbox("alpine").arguments(self.root, "n", "true", False)
-            return [m.split("target=")[1] for m in run if m.startswith("type=bind") and "/work/." in m]
+    def git_mounts(self):
+        run = sandbox.Sandbox("alpine").arguments(self.root, "n", "true", False)
+        return [m.split("target=/work/")[1] for m in run if m.startswith(f"type=bind,source={self.root / '.git'},")]
 
-        if not (self.root / ".GIT").exists():  # a computer where case matters
-            self.assertEqual(targets(), ["/work/.git,readonly"])
-            (self.root / ".GIT").mkdir()  # pretend that it does not
-        found = targets()
-        self.assertEqual(len({t.lower() for t in found}), 1)
-        self.assertEqual(len(set(found)), 8)
+    def test_every_name_that_reaches_git_is_mounted_read_only(self):
+        if not (self.root / ".GIT").exists():  # a computer where case matters and there are no short names
+            self.assertEqual(self.git_mounts(), [".git,readonly"])
+            (self.root / ".GIT").mkdir()  # pretend that case does not matter
+        if not (self.root / "git~1").exists():
+            try:
+                os.symlink(self.root / ".git", self.root / "git~1", target_is_directory=True)
+            except OSError:
+                self.skipTest("cannot pretend that there is a short name here")
+        mounts = self.git_mounts()
+        self.assertTrue(all(m.endswith(",readonly") for m in mounts))
+        names = {m.removesuffix(",readonly") for m in mounts}
+        self.assertEqual(len(names), 8 + 8)
+        self.assertTrue({".git", ".GIT", ".gIt", "git~1", "GIT~1"} <= names)
+
+    def test_short_names_that_are_not_git_are_left_alone(self):
+        if not (self.root / "git~1").exists():
+            (self.root / "git~1").mkdir()
+        if not os.path.samefile(self.root / "git~1", self.root / ".git"):
+            self.assertNotIn("git~1", sandbox.aliases(self.root))
 
     def test_nothing_runs_outside_when_the_sandbox_cannot_be_used(self):
         touch = f'"{sys.executable}" -c "open(\'ran\', \'w\')"'

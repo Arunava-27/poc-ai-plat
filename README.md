@@ -218,7 +218,7 @@ and `.git` cannot be written. Pick any image that suits the project, such as `no
 
 | In the sandbox | |
 | --- | --- |
-| Files | Only the project folder. `.git` (under any capitalisation) and `.poc-agent.json` are read-only |
+| Files | Only the project folder. `.git` (under any capitalisation or Windows short name) and `.poc-agent.json` are read-only |
 | Network | None, so installing packages fails there. Build them into your image |
 | Limits | 2 CPUs, 2 GB of memory, 512 processes, no added privileges |
 | Commands | Run by `sh` in Linux, so Windows-only tools and builds do not work |
