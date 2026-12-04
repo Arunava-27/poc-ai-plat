@@ -15,7 +15,7 @@ KEYS = {
     "model": ("model to use in this project", "qwen3.5:4b"),
     "think": ("on, hidden or off", "off"),
     "mode": ("mode to start in: ask or plan", "plan"),
-    "check": ("command to run after the agent's edits", "javac *.java"),
+    "check": ("command to run after the agent's edits", "npm test"),
     "autocompact": ("summarise at this percentage of memory (30-90), or 0 for never", "70"),
     "web": ("may the agent ask to read web pages: true or false", "false"),
     "skip": ("extra folder names to leave out of listings and search", "target out"),

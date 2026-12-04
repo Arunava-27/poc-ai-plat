@@ -2,12 +2,12 @@
 
     poc-bench                      every model that can use tools
     poc-bench qwen3.5:9b other:7b  only these
-    poc-bench --only java          only the tasks with this in their name
+    poc-bench --only rename        only the tasks with this in their name
     poc-bench --repeat 3           run every task several times; single runs vary a lot
 
 Each task runs in a temporary folder. Edits are accepted automatically and the model's commands are
-refused, but the checks RUN THE PYTHON AND JAVA CODE THE MODEL WROTE, with your user's permissions.
-The Java tasks need javac and are skipped without it.
+refused, but the checks RUN THE CODE THE MODEL WROTE, with your user's permissions. The JavaScript
+tasks need node and the Java tasks javac; without them those are skipped.
 """
 import argparse
 import os
@@ -46,6 +46,53 @@ TASKS = [
                "README.md": "A small service.\n"},
      "prompt": "Which port does this service listen on? Answer with the number.",
      "reply": "8471"},
+    {"name": "js: fix a bug", "needs": "node",
+     "files": {"stats.js": "function median(numbers) {\n"
+                           "  const sorted = [...numbers].sort();\n"
+                           "  const middle = Math.floor(sorted.length / 2);\n"
+                           "  if (sorted.length % 2) return sorted[middle];\n"
+                           "  return (sorted[middle - 1] + sorted[middle]) / 2;\n"
+                           "}\n\n"
+                           "module.exports = { median };\n"},
+     "prompt": "median in stats.js gives wrong answers for some lists, such as [10, 9, 1]. Fix it.",
+     "js": "const { median } = await load('stats.js');\n"
+           "assert.strictEqual(median([10, 9, 1]), 9);\n"
+           "assert.strictEqual(median([4, 100, 3, 20]), 12);"},
+    {"name": "js: write code", "needs": "node",
+     "files": {},
+     "prompt": "Create slug.js that exports a function slugify(text): lower case, with the words joined "
+               "by single hyphens, and no punctuation or hyphens at either end.",
+     "js": "const { slugify } = await load('slug.js');\n"
+           "assert.strictEqual(slugify('  Hello, World!  '), 'hello-world');\n"
+           "assert.strictEqual(slugify('A -- b  c'), 'a-b-c');"},
+    {"name": "js: rename", "needs": "node",
+     "files": {"shop.js": "function calc(price, count) {\n  return price * count;\n}\n\n"
+                          "module.exports = { calc };\n",
+               "cart.js": "const { calc } = require('./shop');\n\n"
+                          "function total() {\n  return calc(3, 4);\n}\n\n"
+                          "module.exports = { total };\n"},
+     "prompt": "Rename the function calc to totalPrice everywhere in this project.",
+     "js": "const shop = await load('shop.js');\n"
+           "const { total } = await load('cart.js');\n"
+           "assert.strictEqual(total(), 12);\n"
+           "assert.strictEqual(shop.totalPrice(2, 5), 10);\n"
+           "assert.strictEqual(shop.calc, undefined);"},
+    {"name": "js: add a method", "needs": "node",
+     "files": {"src/account.js": "class Account {\n"
+                                 "  #balance = 0;\n\n"
+                                 "  deposit(amount) {\n    this.#balance += amount;\n  }\n\n"
+                                 "  balance() {\n    return this.#balance;\n  }\n"
+                                 "}\n\n"
+                                 "module.exports = { Account };\n"},
+     "prompt": "Add a method withdraw(amount) to the Account class. It must throw a RangeError "
+               "if the amount is more than the balance.",
+     "js": "const { Account } = await load('src/account.js');\n"
+           "const account = new Account();\n"
+           "account.deposit(10);\n"
+           "account.withdraw(4);\n"
+           "assert.strictEqual(account.balance(), 6);\n"
+           "assert.throws(() => account.withdraw(7), RangeError);\n"
+           "assert.strictEqual(account.balance(), 6);"},
     {"name": "java: fix a bug", "needs": "javac",
      "files": {"Stats.java": "public class Stats {\n"
                              "    public static int max(int[] values) {\n"
@@ -141,6 +188,24 @@ def runs(command, root, timeout):
     return done.returncode == 0
 
 
+# loads a module of the project, however it exports
+JS_PRELUDE = """import assert from "node:assert";
+import { pathToFileURL } from "node:url";
+const load = async (name) => {
+  const found = await import(pathToFileURL(process.argv[2] + "/" + name));
+  return { ...Object(found.default), ...found };
+};
+"""
+
+
+def js_passes(body, root):
+    """Run the checks with node, from a file outside the project."""
+    with tempfile.TemporaryDirectory() as folder:
+        check = Path(folder) / "check.mjs"
+        check.write_text(JS_PRELUDE + body + "\nprocess.exit(0);\n", encoding="utf-8")
+        return runs(["node", str(check), str(root)], folder, 30)
+
+
 def java_passes(body, root):
     """Compile the project's Java files with a class that holds the checks, outside the project, and run it."""
     with tempfile.TemporaryDirectory() as folder:
@@ -155,6 +220,8 @@ def java_passes(body, root):
 def passed(task, root, ui):
     if "reply" in task:
         return bool(ui.replies) and task["reply"] in ui.replies[-1]
+    if "js" in task:
+        return js_passes(task["js"], root)
     if "java" in task:
         return java_passes(task["java"], root)
     return runs([sys.executable, "-B", "-c", task["check"]], root, 20)
@@ -225,7 +292,7 @@ def main(argv=None):
     p.add_argument("models", nargs="*", help="models to compare (default: all that can use tools)")
     p.add_argument("--model-url", default=os.environ.get("MODEL_URL", "http://127.0.0.1:11434/v1"))
     p.add_argument("--think", choices=("on", "off"), default="on")
-    p.add_argument("--only", default="", help="only tasks with this in their name, such as java")
+    p.add_argument("--only", default="", help="only tasks with this in their name, such as rename")
     p.add_argument("--repeat", type=int, default=1, help="runs of each task (default 1)")
     args = p.parse_args(argv)
     sys.stdout.reconfigure(errors="replace")
@@ -244,7 +311,8 @@ def main(argv=None):
         return 1
     tasks, skipped = available(args.only)
     if skipped:
-        print(paint("Skipped, javac is not on PATH: " + ", ".join(skipped), "yellow"))
+        programs = sorted({t["needs"] for t in TASKS if t["name"] in skipped})
+        print(paint(f"Skipped, not on PATH: {', '.join(programs)} (needed by {', '.join(skipped)})", "yellow"))
     if not tasks or args.repeat < 1:
         print(paint("There is nothing to run.", "red"))
         return 1

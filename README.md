@@ -264,10 +264,10 @@ You can edit it by hand (changes apply to the next request) or with `/config set
   "model": "qwen3.5:4b",
   "think": "off",
   "mode": "ask",
-  "check": "javac *.java",
+  "check": "python -m pytest -q",
   "autocompact": 70,
   "web": false,
-  "skip": ["target", "out"]
+  "skip": ["coverage", "target"]
 }
 ```
 
@@ -305,7 +305,7 @@ with keyboard input can only be allowed exactly as written.
 `/permissions` lists the rules of the current project and changes them:
 
 ```
-/permissions allow run javac *
+/permissions allow run npm test *
 ```
 
 ```
@@ -363,7 +363,7 @@ on demand. Details can get lost; use `/new` for an unrelated task.
 ## Models
 
 Add models on the **model machine** with `ollama pull <name>`, then switch in the agent with
-`/model`. To compare them on small coding tasks, four in Python and plain files and four in Java:
+`/model`. To compare them on small coding tasks, four each in Python and plain files, JavaScript and Java:
 
 ```bash
 poc-bench
@@ -374,19 +374,21 @@ or only some: `poc-bench qwen3.5:9b qwen3.5:4b`.
 | Option | Does |
 | --- | --- |
 | `--think off` | Compare without thinking |
-| `--only java` | Only the tasks with this in their name |
+| `--only rename` | Only the tasks with this in their name |
 | `--repeat 3` | Run every task several times; single runs vary a lot |
 
-The Java tasks need `javac` where the benchmark runs, and are skipped without it. Edits are accepted
-and the model's commands refused, but **judging a task runs the Python and Java the model wrote**,
-with your user's permissions.
+The JavaScript tasks need `node` and the Java tasks `javac` where the benchmark runs; without them
+those tasks are skipped. The agent itself needs neither, and works with projects in any language.
+Edits are accepted and the model's commands refused, but **judging a task runs the code the model
+wrote**, with your user's permissions.
 
 Besides passes and time, the table counts what each model needed, taken from the task log: tool
 calls, `invalid` calls (they broke a tool's contract), `errors`, `repeats` (blocked because the same
 call was sent again) and `commands` (times it asked to run something). For your own work,
 `/tasks stats` gives the same for each model, plus how often you answered, refused or stopped it.
 
-Measured on the RTX 3050 8 GB with a 16k context. Times are for one pass through the eight tasks:
+Measured on the RTX 3050 8 GB with a 16k context, before the JavaScript tasks were added, so on the
+Python, plain-file and Java tasks only. Times are for one pass through those eight tasks:
 the average of three passes with thinking off, and a single pass with it on.
 
 | Model | Passed, thinking off | Time | Passed, thinking on | Time | On GPU |

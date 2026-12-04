@@ -251,7 +251,7 @@ def limits_command(session, rest):
         print(f"  {key:<10}{shown:<10}" + paint(lifecycle.MEANINGS[key] + note, "dim"))
 
 
-PERMISSION_HELP = """  /permissions allow run <pattern>    e.g. allow run javac *
+PERMISSION_HELP = """  /permissions allow run <pattern>    e.g. allow run npm test *
   /permissions allow edit <pattern>   edits there are applied unasked, e.g. allow edit src/
   /permissions allow web <site>       e.g. allow web docs.python.org
   /permissions deny run|edit|read|web <pattern>     never, e.g. deny read .env

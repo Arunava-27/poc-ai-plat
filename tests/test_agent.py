@@ -754,15 +754,41 @@ class BenchTests(unittest.TestCase):
                          [1, 0, 3, 1, 1, 1])
         self.assertIn("0/1", bench.table([row], "on"))
 
-    def test_java_tasks_are_left_out_without_javac(self):
+    def test_tasks_are_left_out_without_their_program(self):
         with mock.patch("shutil.which", return_value=None):
             able, skipped = bench.available("rename")
-        self.assertEqual(([t["name"] for t in able], skipped), (["rename"], ["java: rename"]))
+        self.assertEqual(([t["name"] for t in able], skipped), (["rename"], ["js: rename", "java: rename"]))
+
+    def judged(self, key, judge, solved):
+        """Every task of a kind fails as it starts and passes once solved."""
+        for task in (t for t in bench.TASKS if key in t):
+            for content, expected in ((task["files"], False), ({**task["files"], **solved[task["name"]]}, True)):
+                with tempfile.TemporaryDirectory() as folder:
+                    for name, text in content.items():
+                        (Path(folder) / name).parent.mkdir(parents=True, exist_ok=True)
+                        (Path(folder) / name).write_text(text)
+                    self.assertEqual(judge(task[key], Path(folder)), expected, task["name"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs node")
+    def test_javascript_checks_fail_before_and_pass_after_a_solution(self):
+        files = {t["name"]: t["files"] for t in bench.TASKS if "js" in t}
+        self.judged("js", bench.js_passes, {
+            "js: fix a bug": {"stats.js": files["js: fix a bug"]["stats.js"].replace(
+                ".sort()", ".sort((a, b) => a - b)")},
+            # written the other way of exporting, which must be accepted too
+            "js: write code": {"slug.js": "export function slugify(text) { return text.toLowerCase()"
+                                          ".split(/[^a-z0-9]+/).filter(Boolean).join('-'); }\n"},
+            "js: rename": {name: text.replace("calc", "totalPrice")
+                           for name, text in files["js: rename"].items()},
+            "js: add a method": {"src/account.js": files["js: add a method"]["src/account.js"].replace(
+                "  balance() {", "  withdraw(amount) {\n    if (amount > this.#balance) throw new RangeError();\n"
+                "    this.#balance -= amount;\n  }\n\n  balance() {")},
+        })
 
     @unittest.skipUnless(shutil.which("javac"), "needs javac")
     def test_java_checks_fail_before_and_pass_after_a_solution(self):
         files = {t["name"]: t["files"] for t in bench.TASKS if "java" in t}
-        solved = {
+        self.judged("java", bench.java_passes, {
             "java: fix a bug": {"Stats.java": files["java: fix a bug"]["Stats.java"].replace(
                 "best = 0", "best = values[0]")},
             "java: write code": {"Palindrome.java":
@@ -776,14 +802,7 @@ class BenchTests(unittest.TestCase):
                 "    public long balance()", "    public void withdraw(long amount) {"
                 " if (amount > balance) throw new IllegalArgumentException(); balance -= amount; }\n"
                 "    public long balance()")},
-        }
-        for task in (t for t in bench.TASKS if "java" in t):
-            for content, expected in ((task["files"], False), ({**task["files"], **solved[task["name"]]}, True)):
-                with tempfile.TemporaryDirectory() as folder:
-                    for name, text in content.items():
-                        (Path(folder) / name).parent.mkdir(parents=True, exist_ok=True)
-                        (Path(folder) / name).write_text(text)
-                    self.assertEqual(bench.java_passes(task["java"], Path(folder)), expected, task["name"])
+        })
 
 
 class FakeOllama(BaseHTTPRequestHandler):
