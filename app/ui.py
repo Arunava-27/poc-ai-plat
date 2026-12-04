@@ -45,7 +45,8 @@ SYM = ({"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "�
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE and (os.name != "nt" or "WT_SESSION" in os.environ) else "|/-\\"
 
 LABELS = {"list_files": "List", "read_file": "Read", "search": "Search", "write_file": "Write",
-          "edit_file": "Edit", "run_command": "Run", "check": "Check", "propose_plan": "Plan"}
+          "edit_file": "Edit", "run_command": "Run", "check": "Check", "propose_plan": "Plan",
+          "fetch_page": "Fetch"}
 
 
 def clean(text):
@@ -393,6 +394,7 @@ class TerminalUI:
 
     def approve(self, request):
         self.idle()
+        web = "Asking because a web page was read in this conversation." if request.get("web") else ""
         if request["type"] == "edit":
             print("\n" + style(SYM["dot"], "blue") + " " + style("Proposed change  ", "bold")
                   + clean(request["path"]))
@@ -400,10 +402,22 @@ class TerminalUI:
             added, removed = count_changes(request["diff"])
             # repeated here because a long diff pushes the heading off the screen
             print("\n" + paint(f"{request['path']}  +{added} -{removed}", "dim"))
-            answer = ask(style("Apply?  [y] yes  [N] no  [a] yes to all edits (then Enter): ", "bold"))
-            if answer == "a":
+            if request.get("settings"):
+                web = web or "This file changes how the agent behaves in this project."
+            if web:
+                print(paint(web, "yellow"))
+            every = "" if web else "  [a] yes to all edits"
+            answer = ask(style(f"Apply?  [y] yes  [N] no{every} (then Enter): ", "bold"))
+            if answer == "a" and every:
                 self.session.auto_accept = True
                 return True
+        elif request["type"] == "fetch":
+            title = ("The page redirects to another site" if request.get("redirect")
+                     else "The agent wants to fetch a web page")
+            print("\n" + style(SYM["dot"], "yellow") + " " + style(title, "bold"))
+            print(box([(request["url"], None)], "yellow"))
+            print(paint("Everything in the address is sent to that site.", "dim"))
+            answer = ask(style("Fetch it?  [y] yes  [N] no (then Enter): ", "bold"))
         else:
             print("\n" + style(SYM["dot"], "yellow") + " " + style("The agent wants to run a command", "bold"))
             lines = [(line, None) for line in request["command"].split("\n")]
@@ -411,8 +425,9 @@ class TerminalUI:
                 lines.append(("with this typed into it:", "dim"))
                 lines += [("  " + line, "cyan") for line in request["input"].rstrip("\n").split("\n")]
             print(box(lines, "yellow"))
-            if request.get("note"):
-                print(paint(request["note"], "dim"))
+            for note in (request.get("note"), web):
+                if note:
+                    print(paint(note, "dim"))
             always = "  [a] always allow in this project" if request.get("can_allow") else ""
             answer = ask(style(f"Run it?  [y] yes  [N] no{always}: ", "bold"))
             if answer == "a" and always:

@@ -71,13 +71,15 @@ SPECS = [
     _spec("run_command", "Run a one-line shell command in the project folder (tests, builds, etc). "
           "Nobody can type into it: if the program reads from the keyboard, give all of that text in input.",
           {"command": _str, "input": _str}, ["command"]),
+    _spec("fetch_page", "Read one public web page as text. The user approves each address. "
+          "Use start_char to read further into a long page.", {"url": _str, "start_char": _int}, ["url"]),
 ]
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 READ_TOOLS = {"list_files", "read_file", "search"}
 
 # offered instead of the tools that change things while the agent is planning
-PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS] + [
+PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS | {"fetch_page"}] + [
     _spec("propose_plan", "Show the user your plan: 2 to 8 short steps, in order.",
           {"steps": {"type": "array", "items": _str}}, ["steps"])]
 
@@ -85,6 +87,7 @@ PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS] + [
 class Workspace:
     def __init__(self, root):
         self.root = Path(root).resolve()
+        self.skip = SKIP_DIRS
 
     def resolve(self, path):
         full = (self.root / (path or ".")).resolve()
@@ -109,7 +112,7 @@ class Workspace:
 
     def walk(self, start):
         for base, dirs, files in os.walk(start):
-            dirs[:] = sorted(d for d in dirs if d not in SKIP_DIRS)
+            dirs[:] = sorted(d for d in dirs if d not in self.skip)
             for name in sorted(files):
                 full = Path(base) / name
                 try:

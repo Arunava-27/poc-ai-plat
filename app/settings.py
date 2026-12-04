@@ -27,13 +27,15 @@ class ProjectSettings:
         data = read_json(self.path) if self.path else {}
         check = data.get("check")
         self.check = check if isinstance(check, str) else ""
+        trusted = data.get("trusted")
+        self.trusted = trusted if isinstance(trusted, str) else ""  # approved check from the project file
         allowed = data.get("allowed")
         self.allowed = [list(map(str, entry)) for entry in allowed if isinstance(entry, list) and len(entry) == 2] \
             if isinstance(allowed, list) else []
 
     def save(self):
         if self.path:
-            write_json(self.path, {"check": self.check, "allowed": self.allowed})
+            write_json(self.path, {"check": self.check, "allowed": self.allowed, "trusted": self.trusted})
 
     def is_allowed(self, command, typed):
         """Only the very same command with the very same keyboard input counts."""

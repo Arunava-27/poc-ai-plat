@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops, tunnel
+from . import editor, gitops, project, tunnel
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from .llm import LLMClient, LLMError
@@ -143,12 +143,16 @@ def merge_command(session, name):
 
 def check_command(session, rest):
     settings = session.settings
+    session.reload_project()
+    command_text, source = session.check()
     if rest == "off":
         settings.check = ""
         settings.save()
-        print("No check command for this project.")
+        shared = session.project.values.get("check")
+        print(f"The project file still sets one ({clean(shared)}). /config unset check removes it."
+              if shared else "No check command for this project.")
     elif rest in ("", "now"):
-        if not settings.check:
+        if not command_text:
             print("No check command. Set one, for example: /check python -m unittest")
         elif rest == "now":
             try:
@@ -156,11 +160,69 @@ def check_command(session, rest):
             finally:
                 session.ui.idle()
         else:
-            print("Check command: " + clean(settings.check))
+            print(f"Check command ({source}): {clean(command_text)}")
     else:
         settings.check = rest
         settings.save()
         print("After the agent edits files, this runs without asking: " + clean(rest))
+
+
+def apply_setting(session, key, value):
+    """Make a value from the project file take effect now."""
+    if key == "model":
+        session.client.model, session.measured = value, None
+    elif key == "think":
+        session.think = value
+    elif key == "mode":
+        session.mode = value
+    elif key == "autocompact":
+        session.autocompact = value
+
+
+def config_command(session, rest):
+    config = session.project
+    session.reload_project()
+    action, _, argument = rest.partition(" ")
+    key, _, text = argument.strip().partition(" ")
+    try:
+        if action == "init":
+            if config.path.exists():
+                print(f"{project.NAME} already exists. /config shows it.")
+                return
+            values = {"model": session.client.model, "think": session.think,
+                      "mode": "plan" if session.plan_mode else "ask",
+                      "autocompact": session.autocompact if 30 <= session.autocompact <= 90 else 0,
+                      "web": True, "skip": []}
+            if session.settings.check:
+                values["check"] = session.settings.check
+                session.trust(session.settings.check)
+            config.write(values)
+            print(paint(f"Created {config.path}", "green"))
+        elif action == "set" and key in project.KEYS and text.strip():
+            value = project.parse(key, text)
+            config.write({key: value})
+            if key == "check":
+                session.trust(value)  # the user typed it, so it needs no further approval
+                if session.settings.check:
+                    print(paint("Your own /check still wins over it. /check off removes yours.", "yellow"))
+            apply_setting(session, key, value)
+            print(paint(f"Saved {key} in {project.NAME}.", "green"))
+        elif action == "unset" and key:
+            config.write({key: None})
+            print(f"Removed {key} from {project.NAME}.")
+        elif not rest:
+            print(f"  {config.path}" + ("" if config.path.exists() else "  (not created: /config init)"))
+            for name, (meaning, example) in project.KEYS.items():
+                shown = json.dumps(config.values[name]) if name in config.values else "-"
+                print(f"  {name:<12} {clean(shown):<24} " + paint(meaning, "dim"))
+        else:
+            print("Use /config, /config init, /config set <name> <value> or /config unset <name>.")
+            print("Names: " + ", ".join(project.KEYS))
+    except ValueError as e:
+        print(paint(f"Not saved: {e}", "red"))
+    session.reload_project()
+    for problem in config.problems:
+        print(paint("  " + clean(problem), "yellow"))
 
 
 def allowed_command(session, rest):
@@ -208,6 +270,9 @@ def model_command(session, choice):
     client.model = choice
     session.measured = None
     remember("model", choice)
+    if "model" in session.project.values:
+        print(paint(f"The project file names {session.project.values['model']} for next time. "
+                    f"To change that: /config set model {choice}", "yellow"))
     print(paint(f"Now using {choice}. The first reply is slower while it loads.", "green"))
 
 
@@ -295,8 +360,15 @@ def command(session, line):
         check_command(session, rest)
     elif name == "/allowed":
         allowed_command(session, rest)
+    elif name == "/config":
+        config_command(session, rest)
     elif name == "/model":
         model_command(session, rest)
+    elif name == "/fetch":
+        if rest:
+            session.fetch(rest)
+        else:
+            print("Give an address, for example: /fetch docs.python.org/3/library/json.html")
     elif name == "/compact":
         session.compact()
     elif name == "/autocompact":
@@ -456,7 +528,10 @@ def meter(share, size=8):
 def status_line(session):
     share = session.memory()
     level = "red" if share >= 0.9 else "yellow" if share >= 0.7 else "dim"
-    return editor.Status(MODE_NAMES[session.mode], "shift+tab",
+    mode = MODE_NAMES[session.mode]
+    if session.web_read and session.auto_accept:
+        mode += " (paused: web page read, /new resumes)"
+    return editor.Status(mode, "shift+tab",
                          [(session.client.model, "dim"), (f"thinking {session.think} (ctrl+t)", "dim"),
                           (f"memory {meter(share)} {share:.0%}", level)],
                          MODE_COLORS[session.mode])
@@ -469,7 +544,8 @@ class Prompt:
         self.session = session
         self.boxed = key_by_key()
         self.cache = {}
-        self.completer = Completer(session.ws.root, self._branches, self._models)
+        self.completer = Completer(session.ws.root, self._branches, self._models,
+                                   lambda: session.ws.skip)
         saved = read_json(HISTORY_PATH).get("inputs")
         self.history = [str(i) for i in saved] if isinstance(saved, list) else []
 
@@ -572,7 +648,7 @@ def main(argv=None):
     p.add_argument("--auto-accept", action="store_true", help="accept edits without asking")
     p.add_argument("-c", "--continue", dest="resume", action="store_true",
                    help="continue the latest session for this folder")
-    p.add_argument("--think", choices=("on", "hidden", "off"), default="on",
+    p.add_argument("--think", choices=("on", "hidden", "off"),
                    help="show the model's thinking (default), hide it, or turn it off")
     p.add_argument("--context", type=int, default=16384, help="context window set on the model server")
     args = p.parse_args(argv)
@@ -583,8 +659,9 @@ def main(argv=None):
     root = Path(args.folder).expanduser()
     if not root.is_dir():
         p.error(f"not a folder: {args.folder}")
-    model = (args.model or os.environ.get("MODEL_NAME") or read_json(CONFIG_PATH).get("model")
-             or DEFAULT_MODEL)
+    shared = project.ProjectConfig(root).values  # command line first, then the project, then your own
+    model = (args.model or os.environ.get("MODEL_NAME") or shared.get("model")
+             or read_json(CONFIG_PATH).get("model") or DEFAULT_MODEL)
     client = LLMClient(args.model_url, model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
     link = None if args.no_tunnel else auto_tunnel(args.model_url, args.tunnel)
     try:
@@ -601,11 +678,12 @@ def converse(args, root, model, client, link):
                                    ProjectSettings(PROJECTS_PATH, root.resolve()))
     session.context = args.context
     session.budget = int(args.context * 2.2)  # characters of history that fit beside a reply
-    saved = read_json(CONFIG_PATH).get("autocompact")
+    shared = session.project.values
+    saved = shared.get("autocompact", read_json(CONFIG_PATH).get("autocompact"))
     if isinstance(saved, int):
         session.autocompact = saved
-    session.auto_accept = args.auto_accept
-    session.think = args.think
+    session.mode = "auto" if args.auto_accept else shared.get("mode", "ask")
+    session.think = args.think or shared.get("think", "on")
 
     problem = check_model(client)
     try:
@@ -623,15 +701,19 @@ def converse(args, root, model, client, link):
         notices.append(("Not a git repository. Use /init to track changes.", "yellow"))
     if session.instructions():
         notices.append(("Following the instructions in AGENTS.md.", "dim"))
-    if session.settings.check:
-        notices.append(("Check command: " + session.settings.check, "dim"))
+    if session.project.values:
+        notices.append((f"Using the project settings in {project.NAME} (/config shows them).", "dim"))
+    notices += [(problem, "yellow") for problem in session.project.problems]
+    command_text, source = session.check()
+    if command_text:
+        notices.append((f"Check command ({source}): {command_text}", "dim"))
     try:
         if not args.resume and earlier_sessions(session):
             notices.append((f"Earlier session found {SYM['sep']} /resume to continue it", "dim"))
         if notices:
             print()
         for text, color in notices:
-            for part in textwrap.wrap(text, width() - 3):
+            for part in textwrap.wrap(clean(text), width() - 3):
                 print("   " + paint(part, color))
         if args.resume:
             resume(session)

@@ -15,6 +15,8 @@ COMMANDS = [
     ("/check", "<command>|now|off", "run this after the agent's edits; failures go back to it", True),
     ("/allowed", "[remove <n>|clear]", "commands that run here without asking", True),
     ("/model", "[name]", "list the models on the server, or switch", True),
+    ("/fetch", "<url>", "read a web page into the conversation", False),
+    ("/config", "[init|set|unset]", "this project's settings file, .poc-agent.json", True),
     ("/usage", "", "context, memory and token use", True),
     ("/compact", "", "summarise the conversation to free up memory", True),
     ("/autocompact", "[on|off|30-90]", "when to summarise automatically", True),
@@ -40,16 +42,16 @@ COMMANDS = [
 
 CHOICES = {"/plan": ["on", "off"], "/mode": ["ask", "auto", "plan"], "/auto": ["on", "off"],
            "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"], "/check": ["now", "off"],
-           "/allowed": ["clear"]}
+           "/allowed": ["clear"], "/config": ["init", "set", "unset"]}
 
 MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]*)|([^\s"]*))$')
 
 
-def project_files(root):
+def project_files(root, skip=SKIP_DIRS):
     """Every folder (ending in /) and file below root, as forward-slash paths."""
     found = []
     for base, dirs, files in os.walk(root):
-        dirs[:] = sorted((d for d in dirs if d not in SKIP_DIRS), key=str.lower)
+        dirs[:] = sorted((d for d in dirs if d not in skip), key=str.lower)
         prefix = os.path.relpath(base, root).replace(os.sep, "/")
         prefix = "" if prefix == "." else prefix + "/"
         found += [prefix + d + "/" for d in dirs]
@@ -90,8 +92,8 @@ def file_items(paths, query):
 
 
 class Completer:
-    def __init__(self, root, branches=lambda: [], models=lambda: []):
-        self.root, self.branches, self.models = root, branches, models
+    def __init__(self, root, branches=lambda: [], models=lambda: [], skip=lambda: SKIP_DIRS):
+        self.root, self.branches, self.models, self.skip = root, branches, models, skip
         self.files = None
 
     def forget(self):
@@ -103,7 +105,7 @@ class Completer:
         mention = MENTION.search(before)
         if mention:
             if self.files is None:
-                self.files = project_files(self.root)
+                self.files = project_files(self.root, self.skip())
             query = mention[1] if mention[1] is not None else mention[2]
             items = file_items(self.files, query.replace("\\", "/"))
             return (mention.start(), items) if items else None

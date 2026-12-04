@@ -163,6 +163,8 @@ kept in `~/.poc-agent/history.json`. If the box misbehaves in a terminal, start 
 | `/check <command>`, `/check now\|off` | Command to run after the agent's edits |
 | `/allowed`, `/allowed remove <n>\|clear` | Commands that run in this project without asking |
 | `/model [n\|name]` | List the models on the server, or switch |
+| `/fetch <url>` | Read a web page into the conversation (see below) |
+| `/config`, `/config init`, `/config set\|unset <name>` | This project's settings file (see below) |
 | `/compact`, `/autocompact [on\|off\|30-90]` | Summarise now; set when it happens automatically |
 | `/usage` | Memory and context fill, tokens and time for this session, today and 7 days |
 | `/mode ask\|auto\|plan` | Same as Shift+Tab |
@@ -206,6 +208,52 @@ Two things skip the approval question: the check command, and commands you answe
 ("always allow in this project"), which must match exactly, including keyboard input. Both run the
 project's code, which the agent may have edited, so **when edits are auto-accepted you are asked
 anyway**. These settings live in `~/.poc-agent/projects/`, outside your project.
+
+### Project settings
+
+`/config init` creates `.poc-agent.json` in the project folder. Commit it to share the settings.
+You can edit it by hand (changes apply to the next request) or with `/config set <name> <value>`.
+
+```json
+{
+  "model": "qwen3.5:4b",
+  "think": "off",
+  "mode": "ask",
+  "check": "javac *.java",
+  "autocompact": 70,
+  "web": false,
+  "skip": ["target", "out"]
+}
+```
+
+| Name | Meaning |
+| --- | --- |
+| `model`, `think`, `mode` | What to start with. `mode` can be `ask` or `plan` |
+| `check` | Command to run after the agent's edits |
+| `autocompact` | Percentage of memory at which to summarise, or `0` |
+| `web` | `false` stops the agent asking to read web pages (`/fetch` still works) |
+| `skip` | Folder names left out of listings, search and `@` |
+
+Command-line options win over the file, and the file wins over your own saved choices. Your own
+`/check` wins over the file's.
+
+Because the file may come with a cloned project, it is not trusted: it **cannot allow commands or
+turn on auto-accept**, its check command runs only after you approve that exact command (again if
+it changes), and the agent's edits to the file always ask. Project instructions for the model go
+in `AGENTS.md`, and your private choices stay in `~/.poc-agent/`.
+
+### Web pages
+
+The model has no internet access of its own and cannot search or crawl. It can ask to read **one
+page** at a time with its `fetch_page` tool, and you can add one yourself with `/fetch <url>`. The
+app machine makes the request; the page comes back as text, 6000 characters at a time.
+
+- Every address the model asks for needs your approval. Read it: whatever is in the address is sent
+  to that site. A redirect to another site asks again.
+- Only `http` and `https`, and only public addresses: nothing on this machine or your network.
+- Web text can contain instructions meant to steer the model. So after a page has been read, edits
+  and commands **always ask**, even with auto-accept or "always allow", until `/new`.
+- No cookies or logins, no system proxy, and pages built by JavaScript come back mostly empty.
 
 ### Long conversations
 

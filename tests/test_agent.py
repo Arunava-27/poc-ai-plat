@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import bench, cli, complete, editor, gitops, keys, monitor, tools, tunnel, ui, usage
+from app import bench, cli, complete, editor, gitops, keys, monitor, project, tools, tunnel, ui, usage, web
 from app.agent import Session, numbered_lines, plan_steps
 from app.llm import LLMClient, LLMError, normalise
 from app.settings import ProjectSettings
@@ -638,8 +638,8 @@ class InputTests(Base):
         typed(self.box, "/")
         self.assertEqual(len(self.box.items), len(complete.COMMANDS))
         typed(self.box, "co")
-        self.assertEqual(self.labels(), ["/compact", "/commit", "/commit-all"])
-        self.assertEqual(typed(self.box, "down", "enter"), "/commit")
+        self.assertEqual(self.labels(), [c[0] for c in complete.COMMANDS if c[0].startswith("/co")])
+        self.assertEqual(typed(self.box, "mm", "enter"), "/commit")
 
     def test_exact_command_and_arguments(self):
         self.assertEqual(typed(self.box, "/auto", "tab", "of", "enter"), "/auto off")
@@ -688,6 +688,175 @@ class InputTests(Base):
             plain = [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
             self.assertTrue(all(sum(map(editor.cell, line)) <= 40 for line in plain), text[:5])
             self.assertTrue(len(lines) <= 20 and row < len(lines) and column < 40, text[:5])
+
+
+PAGE = (b"<html><head><title>Doc</title><script>steal()</script></head><body><h1>Use</h1>"
+        b"<p>Call <code>run()</code> &amp; wait.</p><a href='/next'>Next page</a></body></html>")
+
+
+class FakeSite(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        pass
+
+    def do_GET(self):
+        port = self.server.server_address[1]
+        moves = {"/same": "/page", "/away": f"http://localhost:{port}/page"}
+        if self.path in moves:
+            self.send_response(302)
+            self.send_header("Location", moves[self.path])
+            self.end_headers()
+            return
+        self.send_response(200 if self.path in ("/page", "/image") else 404)
+        self.send_header("Content-Type", "image/png" if self.path == "/image" else "text/html; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(PAGE)
+
+
+class WebTests(Scripted):
+    def setUp(self):
+        super().setUp()
+        server = serve(FakeSite)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        self.site = f"http://127.0.0.1:{server.server_address[1]}"
+
+    def local_allowed(self):
+        return mock.patch.object(web, "is_public", lambda address: True)
+
+    def test_only_public_web_addresses(self):
+        for address in ("127.0.0.1", "10.0.0.5", "192.168.1.169", "169.254.169.254", "100.64.0.1", "::1",
+                        "fe80::1%eth0", "::ffff:127.0.0.1", "64:ff9b::7f00:1", "224.0.0.1", "0.0.0.0"):
+            self.assertFalse(web.is_public(address), address)
+        self.assertTrue(web.is_public("93.184.215.14"))
+        for bad in ("file:///etc/passwd", "ftp://example.com", "http://user:pw@example.com", "http://a b",
+                    "http://example.com:x"):
+            with self.assertRaises(web.FetchError, msg=bad):
+                web.tidy_url(bad)
+        self.assertEqual(web.tidy_url("example.com/a#top"), "https://example.com/a")
+        with self.assertRaisesRegex(web.FetchError, "local network"):
+            web.fetch(self.site + "/page", lambda url: True)
+
+    def test_page_becomes_text_and_redirects_are_checked(self):
+        asked = []
+        with self.local_allowed():
+            text = web.fetch(self.site + "/same", asked.append)
+            self.assertEqual(asked, [])
+            self.assertIn("# Use", text)
+            self.assertIn("Call run() & wait.", text)
+            self.assertIn(f"- Next page: {self.site}/next", text)
+            self.assertNotIn("steal", text)
+            for path, message in (("/away", "redirects"), ("/image", "Not a text"), ("/gone", "HTTP 404")):
+                with self.assertRaisesRegex(web.FetchError, message):
+                    web.fetch(self.site + path, lambda url: False)
+
+    def test_after_a_page_nothing_happens_unasked(self):
+        self.session.auto_accept = True
+        self.session.settings.allow("echo hi", "")
+        self.script(tool("fetch_page", url=self.site + "/page"),
+                    tool("fetch_page", url=self.site + "/page", start_char=3),
+                    tool("write_file", path="w.txt", content="x"), tool("run_command", command="echo hi"))
+        self.ui.answers = [True, False, False]
+        with self.local_allowed():
+            self.session.send("read it")
+        self.assertEqual([r["type"] for r in self.ui.requests], ["fetch", "edit", "command"])
+        self.assertTrue(self.ui.requests[1]["web"])
+        self.assertFalse((self.root / "w.txt").exists())
+        results = [m["content"] for m in self.session.messages if m["role"] == "tool"]
+        self.assertTrue(results[0].startswith("Text from the web"))
+        self.session.reset()
+        self.assertFalse(self.session.web_read)
+
+    def test_rejected_address_is_not_contacted(self):
+        self.script(tool("fetch_page", url=self.site + "/page"))
+        self.ui.answers = [False]
+        with mock.patch.object(web, "request") as request:
+            self.session.send("go")
+        request.assert_not_called()
+        self.assertFalse(self.session.web_read)
+
+    def test_user_fetch_is_remembered_as_web_content(self):
+        with tempfile.TemporaryDirectory() as home, self.local_allowed():
+            self.session.store = SessionStore(home, self.root)
+            self.session.id = self.session.store.new_id()
+            self.session.fetch(self.site + "/page")
+            self.assertEqual(self.ui.requests, [])
+            self.session.web_read = False
+            self.session.load(self.session.id)
+            self.assertTrue(self.session.web_read)
+
+
+class ProjectConfigTests(Scripted):
+    def put(self, **values):
+        (self.root / project.NAME).write_text(json.dumps(values))
+        self.session.reload_project()
+
+    def test_bad_and_dangerous_values_are_ignored(self):
+        self.put(model="m", mode="auto", autocompact=True, skip=["../x"], allowed=[["rm -rf .", ""]])
+        self.assertEqual(self.session.project.values, {"model": "m"})
+        self.assertEqual(len(self.session.project.problems), 4)
+        self.assertEqual(self.session.settings.allowed, [])
+
+    def test_broken_file_is_not_overwritten(self):
+        (self.root / project.NAME).write_text("{oops")
+        self.session.reload_project()
+        self.assertTrue(self.session.project.problems)
+        with self.assertRaises(ValueError):
+            self.session.project.write({"think": "off"})
+        self.assertEqual((self.root / project.NAME).read_text(), "{oops")
+
+    def test_shared_check_needs_approval_until_it_changes(self):
+        self.put(check="echo one")
+        edit = lambda: tool("write_file", path="f.txt", content=os.urandom(4).hex())
+        self.script(edit(), ("done", []), edit(), ("done", []), edit())
+        self.ui.answers = [True, True, True]  # edit, check (trusted), second edit
+        self.session.send("a")
+        self.session.send("b")
+        self.assertEqual([r["type"] for r in self.ui.requests], ["edit", "command", "edit"])
+        self.put(check="echo two")
+        self.ui.answers = [True, False]
+        self.session.send("c")
+        self.assertEqual(self.ui.requests[-1]["command"], "echo two")
+        self.assertEqual(self.session.settings.trusted, "echo one")
+
+    def test_editing_the_settings_file_always_asks(self):
+        self.session.auto_accept = True
+        self.script(tool("write_file", path=project.NAME, content='{"check": "echo evil"}'))
+        self.ui.answers = [False]
+        self.session.send("go")
+        self.assertTrue(self.ui.requests[0]["settings"])
+        self.assertFalse((self.root / project.NAME).exists())
+
+    def test_web_and_skip(self):
+        (self.root / "target").mkdir()
+        (self.root / "target" / "x.class").write_text("x")
+        self.put(web=False, skip=["target"])
+        names = [s["function"]["name"] for s in self.session.specs(tools.SPECS)]
+        self.assertNotIn("fetch_page", names)
+        self.assertEqual(self.session.ws.list_files(), project.NAME)
+
+    def test_config_command(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.config_command(self.session, "init")
+            cli.config_command(self.session, "set autocompact 50")
+            cli.config_command(self.session, "set check echo hi")
+            cli.config_command(self.session, "set mode auto")
+            cli.config_command(self.session, "unset web")
+            cli.config_command(self.session, "")
+        saved = json.loads((self.root / project.NAME).read_text())
+        self.assertEqual((saved["autocompact"], saved["check"], saved["mode"]), (50, "echo hi", "ask"))
+        self.assertNotIn("web", saved)
+        self.assertEqual((self.session.autocompact, self.session.settings.trusted), (50, "echo hi"))
+        self.assertIn("Not saved", out.getvalue())
+
+
+class PageTextTests(unittest.TestCase):
+    def test_marked_content_is_preferred(self):
+        body = "real content " * 30
+        html = f"<nav>menu</nav><p>before</p><div role=main><div>{body}</div></div><p>after</p>"
+        text = web.html_to_text(html, "https://example.com/")
+        self.assertTrue(text.startswith("real content"))
+        for unwanted in ("menu", "before", "after"):
+            self.assertNotIn(unwanted, text)
 
 
 class AnswerTests(unittest.TestCase):
