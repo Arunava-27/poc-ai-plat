@@ -134,6 +134,7 @@ class AgentTests(Base):
         server = serve(fake_model.Handler)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)  # runs first
         client = LLMClient(f"http://127.0.0.1:{server.server_address[1]}/v1", "fake")
         self.ui = ScriptedUI()
         self.session = Session(self.root, client, self.ui)
@@ -238,6 +239,7 @@ class StreamingTests(unittest.TestCase):
         server = serve(fake_model.Handler)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)  # runs first
         self.client = LLMClient(f"http://127.0.0.1:{server.server_address[1]}/v1", "fake")
 
     def test_pieces_are_reassembled(self):
@@ -260,6 +262,7 @@ class StreamingTests(unittest.TestCase):
         server = serve(Cut)
         self.addCleanup(server.shutdown)
         self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)  # runs first
         client = LLMClient(f"http://127.0.0.1:{server.server_address[1]}/v1", "fake")
         with self.assertRaises(LLMError):
             client.chat([], [], on_delta=lambda *a: None)
@@ -602,12 +605,24 @@ class SandboxTests(Scripted):
         self.assertEqual(run[run.index("--cap-drop") + 1], "ALL")
         self.assertEqual(run[run.index("--pull") + 1], "never")
         mounts = [run[i + 1] for i, a in enumerate(run) if a == "--mount"]
-        self.assertEqual(len(mounts), 3)
+        self.assertEqual(len(mounts), 3 + len(sandbox.aliases(self.root)))
         self.assertEqual(mounts[0], f"type=bind,source={self.root},target=/work")
         self.assertTrue(all(m.endswith(",readonly") for m in mounts[1:]))
         self.assertEqual(run[-4:], ["sh", "alpine", "-c", "make test"])
         self.assertEqual(self.session.log.tasks()[0].steps[0].sandbox, "alpine")
         self.assertIn("Linux container", self.session.messages[0]["content"])
+
+    def test_every_spelling_of_git_is_mounted_where_case_is_ignored(self):
+        def targets():
+            run = sandbox.Sandbox("alpine").arguments(self.root, "n", "true", False)
+            return [m.split("target=")[1] for m in run if m.startswith("type=bind") and "/work/." in m]
+
+        if not (self.root / ".GIT").exists():  # a computer where case matters
+            self.assertEqual(targets(), ["/work/.git,readonly"])
+            (self.root / ".GIT").mkdir()  # pretend that it does not
+        found = targets()
+        self.assertEqual(len({t.lower() for t in found}), 1)
+        self.assertEqual(len(set(found)), 8)
 
     def test_nothing_runs_outside_when_the_sandbox_cannot_be_used(self):
         touch = f'"{sys.executable}" -c "open(\'ran\', \'w\')"'

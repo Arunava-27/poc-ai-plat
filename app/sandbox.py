@@ -4,6 +4,7 @@ If the sandbox cannot be used, the command is refused. It is never run outside i
 
 It protects the rest of the computer, not the project: a command can still change the project's files.
 """
+import itertools
 import os
 import re
 import shutil
@@ -36,6 +37,15 @@ def ask_docker(*arguments, timeout=30):
     return done.returncode == 0, (done.stdout + done.stderr).decode(errors="replace").strip()
 
 
+def aliases(root):
+    """The other spellings of .git that reach it. A folder shared from Windows or macOS ignores case,
+    while the container sees each spelling as a separate path, which needs its own read-only mount."""
+    spellings = ["." + "".join(letters) for letters in itertools.product("gG", "iI", "tT")]
+    if not (root / ".GIT").exists():
+        return []  # case matters here; mounting these would only create empty folders
+    return [s for s in spellings if s != ".git"]
+
+
 def protected(root):
     """Files that must come out of a sandboxed command as they went in: git runs some of them on this
     computer, and the project file changes what the agent may do. {path: content}"""
@@ -44,6 +54,10 @@ def protected(root):
     candidates = [git / "config", git / "config.worktree", git / "info" / "attributes", root / project.NAME]
     if (git / "hooks").is_dir():
         candidates += (git / "hooks").rglob("*")
+    for linked in (git / "modules", git / "worktrees"):  # submodules and extra working trees
+        for path in linked.rglob("*"):
+            if path.name in ("config", "config.worktree") or path.parent.name == "hooks":
+                candidates.append(path)
     for path in candidates:
         if path.is_file() and not path.is_symlink():
             found[path] = path.read_bytes()
@@ -95,7 +109,9 @@ class Sandbox:
 
         run = [*docker(), "run", "--rm", "--init", "--name", name, "--pull", "never", "--network", "none",
                "--cap-drop", "ALL", "--security-opt", "no-new-privileges", *LIMITS,
-               *mount(root, "/work"), *mount(root / ".git", "/work/.git", True)]
+               *mount(root, "/work")]
+        for spelling in [".git", *aliases(root)]:
+            run += mount(root / ".git", f"/work/{spelling}", True)
         if (root / project.NAME).is_file():
             run += mount(root / project.NAME, f"/work/{project.NAME}", True)
         if hasattr(os, "getuid"):  # on Linux, so that new files belong to the user and not to root
@@ -127,7 +143,10 @@ PROBES = (
     ("the project folder is visible and writable", "touch .sandbox-probe && rm .sandbox-probe"),
     ("the network is off", '[ "$(wc -l < /proc/net/route)" -le 1 ]'),  # no way to anywhere
     (".git is read-only", "! touch .git/sandbox-probe 2>/dev/null"),
-    (".git is read-only under another capitalisation", "! touch .GIT/sandbox-probe 2>/dev/null"),
+    (".git is read-only under every capitalisation",
+     "for d in .GIT .Git .giT .gIt .gIT .GiT .GIt; do "
+     'if touch "$d/sandbox-probe" 2>/dev/null; then echo "writable as $d"; exit 1; fi; done'),
+    (".git is read-only under its short Windows name", "! touch git~1/sandbox-probe 2>/dev/null"),
 )
 
 
