@@ -145,7 +145,7 @@ class LLMClient:
                           reply_tokens=usage.get("completion_tokens", 0),
                           tools=[c["name"] for c in calls])
             return text, calls
-        except LLMError as e:
+        except Exception as e:
             record["error"] = str(e)
             raise
         except KeyboardInterrupt:

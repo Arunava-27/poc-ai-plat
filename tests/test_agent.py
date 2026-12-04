@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import (bench, cli, complete, contracts, editor, gitops, keys, monitor, project, tasklog, tools,
-                 tunnel, ui, usage, web)
+from app import (bench, cli, complete, contracts, editor, gitops, keys, lifecycle, monitor, project, tasklog,
+                 tools, tunnel, ui, usage, web)
 from app.agent import Session, numbered_lines, plan_steps
 from app.permissions import Permissions, families, runs_any_code
 from app.llm import LLMClient, LLMError, normalise
@@ -430,6 +430,142 @@ class TaskLogTests(Scripted):
         self.session.send("go")
         self.assertEqual(self.session.messages[-1]["content"], "done")
         self.assertTrue(self.session.log.problem)
+
+
+class LifecycleTests(Scripted):
+    def clocked(self, limits):
+        self.now = 0.0
+        return lifecycle.Lifecycle(limits, clock=lambda: self.now)
+
+    def test_only_listed_changes_of_state_are_possible(self):
+        life = self.clocked({})
+        with self.assertRaisesRegex(RuntimeError, "from 'starting' to 'using tools'"):
+            life.to(lifecycle.State.ACTING)
+        life.to(lifecycle.State.THINKING)
+        with life.during(lifecycle.State.WAITING):
+            with self.assertRaises(RuntimeError):
+                life.to(lifecycle.State.ACTING)
+        self.assertEqual(life.state, lifecycle.State.THINKING)
+        life.to(lifecycle.State.ENDED)
+        with self.assertRaises(RuntimeError):
+            life.to(lifecycle.State.THINKING)
+
+    def test_waiting_for_the_user_is_not_working(self):
+        life = self.clocked({"minutes": 1})
+        life.to(lifecycle.State.THINKING)
+        self.now += 20
+        with life.during(lifecycle.State.WAITING):
+            self.now += 500
+            self.assertEqual(life.working(), 20)
+        life.check_time()
+        self.assertEqual(life.timeout(120), 40)
+        self.now += 40
+        with self.assertRaisesRegex(lifecycle.OutOfBudget, "1 minute"):
+            life.check_time()
+        self.assertEqual(life.spent(), {"thinking": 60.0, "waiting for you": 500.0})
+
+    def test_a_project_can_only_lower_limits(self):
+        effective = lifecycle.effective
+        self.assertEqual(effective({}, {}), lifecycle.DEFAULTS)
+        self.assertEqual(effective({}, {"requests": 5, "minutes": 999})["requests"], 5)
+        self.assertEqual(effective({}, {"minutes": 999})["minutes"], lifecycle.DEFAULTS["minutes"])
+        self.assertEqual(effective({"tokens": 0}, {})["tokens"], 0)
+        self.assertEqual(effective({"tokens": 0}, {"tokens": 10})["tokens"], 10)
+        self.assertIsNotNone(project.problem_with("limits", {"minutes": 0}))
+        self.assertIsNotNone(project.problem_with("limits", {"hours": 1}))
+        self.assertEqual(project.parse("limits", "minutes=10, requests=4"), {"minutes": 10, "requests": 4})
+
+    def test_the_request_limit_stops_the_task(self):
+        self.session.own_limits = {"requests": 2}
+        self.script(*[tool_call("list_files", "{}")] * 9)
+        self.session.send("go")
+        task = self.session.log.tasks()[0]
+        self.assertEqual((task.outcome, len(task.steps)), ("out of budget", 2))
+        self.assertIn("2 model request(s)", self.ui.events[-1]["text"])
+        self.session.own_limits = {}
+        self.script()
+        self.session.send("continue")
+        self.assertEqual(self.session.log.tasks()[0].outcome, "finished")
+
+    def test_the_token_limit_counts_what_the_model_wrote(self):
+        self.session.own_limits = {"tokens": 100}
+
+        def chat(*args, **kwargs):
+            self.client.history.append({"reply_tokens": 60})
+            return tool_call("list_files", "{}")
+
+        self.client.chat = chat
+        self.session.send("go")
+        self.assertEqual(len(self.session.log.tasks()[0].steps), 2)
+        self.assertIn("100 tokens", self.ui.events[-1]["text"])
+
+    def test_a_reply_that_goes_on_too_long_is_cut_off(self):
+        self.session.limits = lambda: {"minutes": 1}
+
+        def chat(messages, specs, on_delta, **kwargs):
+            on_delta("content", "a")
+            self.session.life.since -= 61
+            on_delta("content", "b")
+            self.fail("not cut off")
+
+        self.client.chat = chat
+        self.session.send("go")
+        task = self.session.log.tasks()[0]
+        self.assertEqual((task.outcome, task.during), ("out of budget", "thinking"))
+        self.assertIsInstance(self.session.life, lifecycle.Outside)
+
+    def test_open_calls_are_answered_when_time_runs_out(self):
+        self.session.limits = lambda: {"minutes": 1}
+        calls = [{"id": n, "name": "list_files", "arguments": "{}"} for n in ("one", "two")]
+        self.script(("", calls))
+        listing = self.session.ws.list_files
+
+        def slow(path):
+            self.session.life.since -= 61
+            return listing(path)
+
+        self.session.ws.list_files = slow
+        self.session.send("go")
+        answers = [m["content"] for m in self.session.messages if m["role"] == "tool"]
+        self.assertEqual(len(answers), 2)
+        self.assertIn("limit", answers[1])
+
+    def test_where_a_task_was_stopped_is_recorded(self):
+        self.script(self.command("echo hi"))
+        self.ui.answers = [KeyboardInterrupt()]
+        self.session.send("go")
+        self.assertEqual(self.session.log.tasks()[0].during, "waiting for you")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.show_tasks(self.session.log, 1)
+        self.assertIn("last state: waiting for you", out.getvalue())
+
+    def test_summarising_plans_and_repairs_follow_the_states(self):
+        self.session.settings.check = "exit 1"
+        self.session.budget = 200
+        self.session.messages += [{"role": "user", "content": "x" * 400},
+                                  {"role": "assistant", "content": "y"}]
+        self.session.plan_mode = True
+        write = tool_call("write_file", '{"path": "a.txt", "content": "1"}')
+        self.script(("summary", []), tool_call("list_files", "{}"),
+                    tool_call("propose_plan", '{"steps": ["write it", "stop"]}'), write)
+        self.ui.verdicts, self.ui.answers = [True], [True, True]
+        self.session.plan("do it")
+        self.assertFalse([e for e in self.ui.events if "crashed" in e.get("text", "")])
+        self.assertEqual(self.session.log.tasks()[0].outcome, "check failed")
+
+    def test_limits_command(self):
+        with mock.patch.object(cli, "CONFIG_PATH", self.root / "config.json"):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cli.limits_command(self.session, "minutes 5")
+                cli.limits_command(self.session, "tokens off")
+                cli.limits_command(self.session, "hours 5")
+            self.assertEqual(self.session.limits(), {"requests": 80, "minutes": 5, "tokens": 0})
+            self.assertIn("no limit", out.getvalue())
+            with contextlib.redirect_stdout(io.StringIO()):
+                cli.limits_command(self.session, "reset")
+            self.assertEqual(self.session.limits(), lifecycle.DEFAULTS)
 
 
 class SmartAgentTests(Scripted):

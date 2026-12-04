@@ -181,10 +181,35 @@ the agent.
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
 | `/doctor` | Check the model server and git, and send a test request |
 | `/requests [n]` | Recent model requests: duration, tokens, errors |
+| `/limits [name n\|off]` | What one task may spend (see below) |
 | `/tasks [n\|stats]` | What each task did: tool calls, approvals and results (see below) |
 | `/exit` | Quit |
 
 The agent never commits on its own.
+
+### Task states and limits
+
+A task is always in one state: starting, thinking, using tools, waiting for you, checking,
+summarising or ended. The allowed changes between them are listed in `app/lifecycle.py`, and any
+other change is treated as a bug.
+
+Each request you make may spend at most:
+
+| Limit | Default | Counts |
+| --- | --- | --- |
+| `requests` | 80 | Replies asked of the model, including summaries and repairs |
+| `minutes` | 30 | Time working. Time spent waiting for your answers is left out |
+| `tokens` | 60000 | Tokens written by the model, as the server reports them |
+
+`/limits` shows them, `/limits minutes 10` or `/limits tokens off` changes one for all your
+projects, and `/limits reset` restores the defaults. A project file can only lower them:
+`/config set limits minutes=10 requests=20`.
+
+At a limit the task stops and is logged as `out of budget`; say `continue` to go on with a new
+budget. A reply being written and a running command are cut off when the time runs out. The request
+and token limits are checked before the next request, so the last reply can go over the token limit.
+The time limit cannot interrupt a server that has stopped sending anything; use Ctrl+C. The older
+limits still apply: 25 steps per plan step or repair, and 3 repair attempts.
 
 ### Tool contracts
 
@@ -196,10 +221,10 @@ conversion made is a whole number written as text, such as `"40"`.
 ### Task log
 
 `/tasks` lists the recent requests in this folder and how each ended: `finished`, `check failed`,
-`check not run`, `unfinished`, `stopped`, `model error` or `crashed`. `finished` means the model
+`check not run`, `unfinished`, `stopped`, `out of budget`, `model error` or `crashed`. `finished` means the model
 completed its work, and the check passed if one ran; without a check, nothing proves the result.
 `/tasks 1` shows every step of the latest one: the tool, its target, who allowed it, how it ended
-and the exit code or error. `/tasks stats` totals these for each model.
+and the exit code or error, then how long was spent in each state. `/tasks stats` totals these for each model.
 
 The log is kept in `~/.poc-agent/tasks/`, outside your project. It records your request (the first
 200 characters), paths, commands, addresses and search texts, but no file contents, keyboard input

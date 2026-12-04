@@ -5,6 +5,8 @@ command from it runs only after the user has approved that exact command.
 import json
 from pathlib import Path
 
+from .lifecycle import DEFAULTS
+
 NAME = ".poc-agent.json"
 MAX_SIZE = 20_000
 
@@ -17,6 +19,7 @@ KEYS = {
     "autocompact": ("summarise at this percentage of memory (30-90), or 0 for never", "70"),
     "web": ("may the agent ask to read web pages: true or false", "false"),
     "skip": ("extra folder names to leave out of listings and search", "target out"),
+    "limits": ("lower the task limits here: requests, minutes, tokens", "minutes=10"),
     "deny": ("what the agent may never do here (/permissions share)", ""),
 }
 DENY_KINDS = ("run", "edit", "read", "web")
@@ -40,6 +43,10 @@ def problem_with(key, value):
         good = isinstance(value, list) and all(
             isinstance(v, str) and v and "/" not in v and "\\" not in v for v in value)
         return None if good else "must be a list of folder names"
+    if key == "limits":
+        good = isinstance(value, dict) and all(
+            name in DEFAULTS and type(number) is int and number > 0 for name, number in value.items())
+        return None if good else "must give requests, minutes or tokens as whole numbers above 0"
     if key == "deny":
         good = isinstance(value, dict) and all(
             kind in DENY_KINDS and isinstance(rules, list) and all(isinstance(r, str) and r.strip() for r in rules)
@@ -57,6 +64,9 @@ def parse(key, text):
         if text.lower() == "off":
             return 0
         return int(text.rstrip("%")) if text.rstrip("%").isdigit() else text
+    if key == "limits":
+        pairs = [part.partition("=") for part in text.replace(",", " ").split()]
+        return {name: int(number) if number.isdecimal() else number for name, _, number in pairs}
     if key == "skip":
         return [part.strip("/\\") for part in text.replace(",", " ").split()]
     return text

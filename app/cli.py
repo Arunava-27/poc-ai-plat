@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops, project, tasklog, tunnel
+from . import editor, gitops, lifecycle, project, tasklog, tunnel
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from .llm import LLMClient, LLMError
@@ -229,6 +229,28 @@ def config_command(session, rest):
         print(paint("  " + clean(problem), "yellow"))
 
 
+def limits_command(session, rest):
+    """Show or change what one task may spend. Changes are remembered for every project."""
+    session.reload_project()
+    name, _, text = rest.partition(" ")
+    text = text.strip().replace(",", "").lower()
+    if name == "reset":
+        session.own_limits = {}
+    elif name in lifecycle.DEFAULTS and (text == "off" or text.isdecimal()):
+        session.own_limits = {**session.own_limits, name: 0 if text == "off" else int(text)}
+    elif rest:
+        print("Use /limits, /limits requests|minutes|tokens <number>|off, or /limits reset.")
+        return
+    if rest:
+        write_json(CONFIG_PATH, {**read_json(CONFIG_PATH), "limits": session.own_limits})
+    shared = session.project.values.get("limits", {})
+    print("  Limits for each task:")
+    for key, value in session.limits().items():
+        note = f"  lowered by {project.NAME}" if key in shared and value == shared[key] else ""
+        shown = f"{value:,}" if value else "no limit"
+        print(f"  {key:<10}{shown:<10}" + paint(lifecycle.MEANINGS[key] + note, "dim"))
+
+
 PERMISSION_HELP = """  /permissions allow run <pattern>    e.g. allow run javac *
   /permissions allow edit <pattern>   edits there are applied unasked, e.g. allow edit src/
   /permissions allow web <site>       e.g. allow web docs.python.org
@@ -410,6 +432,8 @@ def command(session, line):
         session.compact()
     elif name == "/autocompact":
         autocompact_command(session, rest)
+    elif name == "/limits":
+        limits_command(session, rest)
     elif name == "/usage":
         show_usage(session)
     elif name == "/mode" and rest in MODES:
@@ -562,6 +586,11 @@ def show_tasks(log, number=None):
                 print(paint("  " + " " * 22 + clean(f" {SYM['sep']} ".join(n for n in notes if n)), "dim"))
         if not task.steps:
             print(paint("  no tools were used", "dim"))
+        if task.spent:
+            print(paint("  time: " + f" {SYM['sep']} ".join(f"{clean(state)} {seconds:.0f}s"
+                                                       for state, seconds in task.spent.items()), "dim"))
+        if task.during and task.outcome in ("stopped", "out of budget", "model error", "crashed"):
+            print(paint(f"  last state: {clean(task.during)}", "dim"))
 
 
 def show_stats(log):
@@ -774,6 +803,8 @@ def converse(args, root, model, client, link):
     session.context = args.context
     session.budget = int(args.context * 2.2)  # characters of history that fit beside a reply
     shared = session.project.values
+    own = read_json(CONFIG_PATH).get("limits")
+    session.own_limits = own if isinstance(own, dict) else {}
     saved = shared.get("autocompact", read_json(CONFIG_PATH).get("autocompact"))
     if isinstance(saved, int):
         session.autocompact = saved

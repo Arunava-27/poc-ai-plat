@@ -4,7 +4,7 @@ JSON lines in the user's home folder. File contents, keyboard input and command 
 import json
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -16,7 +16,7 @@ Decision = Literal["not needed", "approved", "approved for the session", "approv
                    "denied by rule"]
 Status = Literal["ok", "failed", "invalid", "error", "rejected", "denied", "blocked", "stopped"]
 Outcome = Literal["finished", "unfinished", "check failed", "check not run", "stopped",
-                  "model error", "crashed"]
+                  "out of budget", "model error", "crashed"]
 
 
 @dataclass
@@ -42,6 +42,8 @@ class Task:
     outcome: str = ""  # empty if the program ended in the middle of it
     requests: int = 0
     seconds: float = 0.0
+    spent: dict[str, float] = field(default_factory=dict)  # state: seconds in it
+    during: str = ""  # the state it was in when it ended
 
 
 def short(text, limit=CLIP):
@@ -68,10 +70,10 @@ class TaskLog:
             step.target, step.detail = short(step.target), short(step.detail)
             self._write({"event": "step", **asdict(step)})
 
-    def end(self, outcome: Outcome, requests, seconds):
+    def end(self, outcome: Outcome, requests, seconds, spent=None, during=""):
         if self.current:
             self._write({"event": "end", "outcome": outcome, "requests": requests,
-                         "seconds": round(seconds, 1)})
+                         "seconds": round(seconds, 1), "spent": spent or {}, "during": during})
             self.current = None
 
     def _write(self, record):
@@ -120,6 +122,8 @@ class TaskLog:
                     task = tasks[key]
                     task.outcome, task.requests = str(record["outcome"]), int(record["requests"])
                     task.seconds = float(record["seconds"])
+                    task.spent = {str(k): float(v) for k, v in dict(record.get("spent", {})).items()}
+                    task.during = str(record.get("during", ""))
             except (KeyError, TypeError, ValueError):
                 continue
         return list(reversed(tasks.values()))

@@ -5,7 +5,8 @@ import re
 import time
 import urllib.parse
 
-from . import contracts, project, tasklog, tools, web
+from . import contracts, lifecycle, project, tasklog, tools, web
+from .lifecycle import State
 from .llm import LLMError
 from .permissions import Permissions, families, no_grants, runs_any_code
 from .settings import ProjectSettings
@@ -64,6 +65,8 @@ class Session:
         self.store = store
         self.settings = settings or ProjectSettings()
         self.log = log or tasklog.TaskLog()
+        self.own_limits = {}  # the user's task limits, where they differ from lifecycle.DEFAULTS
+        self.life = lifecycle.Outside()  # replaced while a task is running
         self.project = project.ProjectConfig(self.ws.root)
         self.ws.denies = lambda kind, path: self.permissions.denies_path(kind, path)
         self.unreviewed = False  # an edit was applied during this turn without the user seeing it first
@@ -101,6 +104,9 @@ class Session:
         if self.project.values.get("web", True):
             return offered
         return [s for s in offered if s["function"]["name"] != "fetch_page"]
+
+    def limits(self):
+        return lifecycle.effective(self.own_limits, self.project.values.get("limits", {}))
 
     def check(self):
         """(command, where it comes from). The user's own /check wins over the project file."""
@@ -244,6 +250,7 @@ class Session:
         history = getattr(self.client, "history", [])
         first, began, outcome = len(history), time.monotonic(), "unfinished"
         self.log.start(prompt, self.mode, getattr(self.client, "model", ""))
+        self.life = lifecycle.Lifecycle(self.limits())
         try:
             if self.should_compact():
                 self.compact()
@@ -254,6 +261,13 @@ class Session:
             outcome = "stopped"
             self._close_open_calls()
             self.emit("info", text="Stopped.")
+        except lifecycle.OutOfBudget as e:
+            outcome = "out of budget"
+            self.ui.stream_end()
+            self._close_open_calls("Not run: the task reached its limit.")
+            unchecked = " Your check has not passed (/check now)." if edits and self.check()[0] else ""
+            self.emit("error", text=f"Stopped: {e}. Say 'continue' to carry on with a new budget, "
+                                    f"or change it with /limits.{unchecked}")
         except LLMError as e:
             outcome = "model error"
             self._close_open_calls()
@@ -263,7 +277,10 @@ class Session:
             self._close_open_calls()
             self.emit("error", text=f"Agent crashed: {e!r}")
         finally:
-            self.log.end(outcome, len(history) - first, time.monotonic() - began)
+            during, spent = self.life.state.value, self.life.spent()
+            self.life.to(State.ENDED)
+            self.life = lifecycle.Outside()
+            self.log.end(outcome, len(history) - first, time.monotonic() - began, spent, during)
             self.ui.idle()
             self.save()
 
@@ -273,9 +290,15 @@ class Session:
     def _ask_model(self, specs, label="thinking"):
         """One model reply, added to the history. Returns (text, calls)."""
         self._trim()
+        self.life.check()
+        self.life.to(State.THINKING)
+
+        def arriving(kind, text):
+            self.ui.delta(kind, text)
+            self.life.check_time()  # a reply that goes on and on is cut off too
+
         self.ui.thinking(label)
-        text, calls = self.client.chat(self.messages, specs, on_delta=self.ui.delta,
-                                       think=self.think != "off")
+        text, calls = self._chat(self.messages, specs, on_delta=arriving, think=self.think != "off")
         on_screen = self.ui.stream_end()
         history = getattr(self.client, "history", None)
         used = history[-1].get("prompt_tokens", 0) if history else 0
@@ -289,6 +312,16 @@ class Session:
         if text and not on_screen:
             self.emit("assistant", text=text)
         return text, calls
+
+    def _chat(self, messages, specs, **options):
+        """One request to the model, counted against the task's budget."""
+        history = getattr(self.client, "history", [])
+        first = len(history)
+        self.life.requests += 1
+        try:
+            return self.client.chat(messages, specs, **options)
+        finally:
+            self.life.tokens += sum(r.get("reply_tokens", 0) for r in history[first:])
 
     def _answer(self, call, result):
         self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
@@ -339,7 +372,8 @@ class Session:
                     return None
             if not steps:
                 continue
-            verdict = self.ui.review_plan(steps)
+            with self.life.during(State.WAITING):
+                verdict = self.ui.review_plan(steps)
             self.log.step(tasklog.Step("propose_plan", f"{len(steps)} steps",
                                        "approved" if verdict is True else "rejected",
                                        "ok" if verdict is True else "rejected",
@@ -373,6 +407,7 @@ class Session:
             self.log.step(step)
 
     def _check(self, requested, step):
+        self.life.check_time()
         command, source = self.check()
         step.target = command
         rule = self.permissions.denies_command(command)
@@ -387,7 +422,7 @@ class Session:
         elif (self.auto_accept or self.unreviewed) and not requested:
             note = "The check command. Asking because edits were accepted without review."
         if note:
-            if not self.ui.approve({"type": "command", "command": command, "input": "", "note": note}):
+            if not self._approve({"type": "command", "command": command, "input": "", "note": note}):
                 step.decision, step.status = "rejected", "rejected"
                 self.emit("info", text="Check skipped.")
                 return None
@@ -396,7 +431,7 @@ class Session:
                 self.trust(command)
         self.ui.thinking("running check")
         try:
-            result = self.ws.run_command(command, timeout=300)
+            result = self.ws.run_command(command, timeout=self.life.timeout(300))
         except (tools.ToolError, OSError) as e:
             step.status, step.detail = "error", str(e)
             self.emit("error", text=f"Could not run the check: {e}")
@@ -421,6 +456,7 @@ class Session:
         if not command:
             return "finished"
         for attempt in range(MAX_FIXES + 1):
+            self.life.to(State.CHECKING)
             result = self.run_check()
             if result is None:
                 return "check not run"
@@ -448,10 +484,12 @@ class Session:
         text = transcript(history)
         if len(text) > self.budget:  # keep the beginning, where the goal is, and the latest part
             text = text[:self.budget // 4] + "\n[...]\n" + text[-self.budget * 3 // 4:]
+        self.life.check()
         self.ui.thinking("summarising the conversation")
         try:
-            summary, _ = self.client.chat([{"role": "system", "content": SUMMARY_PROMPT},
-                                           {"role": "user", "content": text}], [], think=False)
+            with self.life.during(State.SUMMARISING):
+                summary, _ = self._chat([{"role": "system", "content": SUMMARY_PROMPT},
+                                         {"role": "user", "content": text}], [], think=False)
         except LLMError as e:
             self.emit("error", text=f"Could not summarise: {e}")
             return False
@@ -487,15 +525,17 @@ class Session:
         self.emit("tool", name=name, summary=summary, status="blocked", detail="")
         return "Not run. " + reason
 
-    def _close_open_calls(self):
+    def _close_open_calls(self, reason="Cancelled by user."):
         """Every tool call needs a result in the history, even when a turn is cut short."""
         answered = {m["tool_call_id"] for m in self.messages if m["role"] == "tool"}
         missing = [c["id"] for m in self.messages for c in m.get("tool_calls", []) if c["id"] not in answered]
         for call_id in missing:
-            self.messages.append({"role": "tool", "tool_call_id": call_id, "content": "Cancelled by user."})
+            self.messages.append({"role": "tool", "tool_call_id": call_id, "content": reason})
 
     def _run(self, call, edits):
         """Carry out one tool call and note in the task log what became of it."""
+        self.life.check_time()
+        self.life.to(State.ACTING)
         step, began = tasklog.Step(call["name"]), time.monotonic()
         try:
             try:
@@ -582,7 +622,7 @@ class Session:
                         self.emit("tool", name=name, summary=command, status="rejected", detail="")
                         return "The user rejected this command. It was not run."
                 self.ui.thinking("running command")
-                result = self.ws.run_command(command, input=typed)
+                result = self.ws.run_command(command, timeout=self.life.timeout(120), input=typed)
                 step.detail = result.split("\n", 1)[0]
                 if not result.startswith("exit code 0\n"):
                     step.status = "failed"
@@ -613,10 +653,14 @@ class Session:
         except (tools.ToolError, OSError, ValueError) as e:
             return self._failed(name, str(e), step)
 
+    def _approve(self, request):
+        with self.life.during(State.WAITING):
+            return self.ui.approve(request)
+
     def _permit(self, request, grants, step):
         """Ask the user. grants are the ways of not being asked again: (key, label, apply)."""
         request["grants"] = [(key, label) for key, label, _ in grants]
-        answer = self.ui.approve(request)
+        answer = self._approve(request)
         step.decision, step.status = "rejected", "rejected"
         for key, label, apply in grants:
             if answer == key:
@@ -713,7 +757,7 @@ class Session:
         def follow(new):
             if self.permissions.denies_url(new):
                 return False
-            return self.permissions.allows_url(new) or self.ui.approve(
+            return self.permissions.allows_url(new) or self._approve(
                 {"type": "fetch", "url": new, "redirect": True})
 
         text = web.fetch(url, follow)
