@@ -1,12 +1,40 @@
 """The input box: editing, a pop-up menu of suggestions, history and a status line."""
+import re
 import shutil
 import sys
 import unicodedata
 
 from . import keys
-from .ui import SYM, style
+from .ui import SYM, style, width
 
 MENU_ROWS = 8
+ANSI = re.compile(r"\x1b\[[0-9;]*m")
+
+
+class Status:
+    """The line under the box. color also tints the border, so the mode is visible at a glance."""
+
+    def __init__(self, left="", hint="", right=(), color="accent"):
+        self.left, self.hint, self.color = left, hint, color
+        self.right = list(right)  # (text, style); the first ones are dropped first if space is short
+
+
+def footer(status, columns):
+    room = columns - 2
+    left = fit(f"{SYM['dot']} {status.left}", room)
+    used = len(left)
+    out = " " + style(left, status.color)
+    if status.hint and used + len(status.hint) + 2 <= room:
+        out += "  " + style(status.hint, "dim")
+        used += len(status.hint) + 2
+    parts = list(status.right)
+    separator = f" {SYM['sep']} "
+    while parts and used + 3 + len(separator.join(t for t, _ in parts)) > room:
+        parts.pop(0)
+    if parts:
+        pad = room - used - len(separator.join(t for t, _ in parts))
+        out += " " * pad + style(separator, "dim").join(style(t, s) for t, s in parts)
+    return out
 
 
 class Item:
@@ -43,7 +71,7 @@ class Editor:
     def __init__(self, complete=None, history=(), status=None, hotkeys=None):
         self.complete = complete or (lambda text, cursor: None)
         self.history = list(history)
-        self.status = status or (lambda: "")
+        self.status = status or Status
         self.hotkeys = hotkeys or {}
         self.text, self.cursor = "", 0
         self.recalled, self.draft = len(self.history), ""
@@ -216,15 +244,18 @@ class Editor:
         shown = max(3, height - MENU_ROWS - 5)  # the cursor cannot move above the screen
         first = max(0, min(row - shown + 1, len(rows) - shown))
         inner = self.columns - 2
-        lines = [style(SYM["tl"] + SYM["h"] * inner + SYM["tr"], "dim")]
+        status = self.status()
+        edge = status.color
+        lines = [style(SYM["tl"] + SYM["h"] * inner + SYM["tr"], edge)]
         for number, (_, text) in enumerate(rows[first:first + shown], first):
-            mark = style(SYM["prompt"], "accent") if number == 0 else " "
+            mark = style(SYM["prompt"], edge) if number == 0 else " "
             pad = " " * (room - sum(map(cell, text)))
             body = text + pad
             if not self.text:
-                body = style(fit("Ask for a change.  / for commands, @ for files", room).ljust(room), "dim")
-            lines.append(style(SYM["v"], "dim") + f" {mark} {body} " + style(SYM["v"], "dim"))
-        lines.append(style(SYM["bl"] + SYM["h"] * inner + SYM["br"], "dim"))
+                hint = f"Ask for a change{SYM['more']}     / commands     @ files"
+                body = style(fit(hint, room).ljust(room), "dim")
+            lines.append(style(SYM["v"], edge) + f" {mark} {body} " + style(SYM["v"], edge))
+        lines.append(style(SYM["bl"] + SYM["h"] * inner + SYM["br"], edge))
         cursor = (1 + row - first, 4 + column)
         if self.items:
             top = max(0, min(self.selected - MENU_ROWS // 2, len(self.items) - MENU_ROWS))
@@ -239,7 +270,7 @@ class Editor:
             lines.append(style(fit(f"   {more}up/down select, Tab complete, Enter choose, Esc close",
                                    self.columns - 1), "dim"))
         else:
-            lines.append(" " + style(fit(self.status(), self.columns - 2), "dim"))
+            lines.append(footer(status, self.columns))
         return lines, cursor[0], cursor[1]
 
 
@@ -247,20 +278,32 @@ class Screen:
     """Redraws a block of lines in place at the bottom of the terminal."""
 
     def __init__(self):
-        self.row = 0  # where the cursor sits inside the block
+        self.row = self.column = 0  # where the cursor sits inside the block
+        self.widths = []
+
+    def _above(self):
+        """Rows between the top of the block and the cursor. A narrower window rewraps old lines."""
+        columns = max(shutil.get_terminal_size().columns, 1)
+        return sum(max(1, -(-w // columns)) for w in self.widths[:self.row]) + self.column // columns
+
+    def _top(self):
+        up = self._above()
+        return (f"\033[{up}A" if up else "") + "\r\033[J"
 
     def draw(self, lines, row, column):
-        out = (f"\033[{self.row}A" if self.row else "") + "\r\033[J" + "\n".join(lines)
+        out = self._top() + "\n".join(lines)
         up = len(lines) - 1 - row
         out += (f"\033[{up}A" if up else "") + "\r" + (f"\033[{column}C" if column else "")
         sys.stdout.write(out)
         sys.stdout.flush()
-        self.row = row
+        self.row, self.column = row, column
+        self.widths = [sum(map(cell, ANSI.sub("", line))) for line in lines]
 
     def clear(self):
-        sys.stdout.write((f"\033[{self.row}A" if self.row else "") + "\r\033[J")
+        sys.stdout.write(self._top())
         sys.stdout.flush()
-        self.row = 0
+        self.row = self.column = 0
+        self.widths = []
 
 
 def read(editor):
@@ -272,7 +315,7 @@ def read(editor):
         try:
             while True:
                 size = shutil.get_terminal_size()
-                screen.draw(*editor.render(min(size.columns - 1, 100), size.lines))
+                screen.draw(*editor.render(width(), size.lines))
                 done = editor.key(source.read())
                 if done is not None:
                     break

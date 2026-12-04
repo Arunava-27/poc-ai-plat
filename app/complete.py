@@ -110,7 +110,7 @@ class Completer:
         if not text.startswith("/") or "\n" in text:
             return None
         if " " not in before:
-            items = [Item(name, f"{args}  {about}".strip(), name, submit=submit)
+            items = [Item(name, f"{args:<20} {about}", name, submit=submit)
                      for name, args, about, submit in COMMANDS if name.startswith(before)]
             items.sort(key=lambda item: item.label != before)  # what was typed in full comes first
             return (0, items) if items else None

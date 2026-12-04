@@ -602,7 +602,7 @@ class InputTests(Base):
         self.assertEqual(typed(self.box, "enter"), ">new a\n    b")
 
     def test_every_line_fits_the_terminal(self):
-        self.box.status = lambda: "s" * 300
+        self.box.status = lambda: editor.Status("m" * 90, "h" * 90, [("r" * 90, "dim"), ("x", "dim")])
         for text in ("", "x" * 500, "\u4f60" * 100, "a\n" * 60, "/", "@"):
             self.box.text, self.box.cursor = text, len(text)
             self.box.refresh()

@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import sys
+import textwrap
 import time
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore
 from .tools import bash_override, clip
-from .ui import COLOR, SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
+from .ui import COLOR, SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt, width
 from .usage import bar, count, describe, read_log, since, totals
 
 KEYS = """
@@ -34,10 +35,22 @@ In the input box:
 
 Mention a file or folder as @path to attach it. Instructions in AGENTS.md are always followed."""
 
-HELP = "Type what you want built or changed.\n\n" + "\n".join(
-    f"  {(name + ' ' + args).strip():<28} {about}" for name, args, about, _ in COMMANDS) + "\n" + KEYS
+GROUPS = {"/plan": "Working", "/status": "Git", "/think": "Conversation and settings"}
+
+
+def help_text():
+    lines = ["Type what you want built or changed."]
+    for name, args, about, _ in COMMANDS:
+        if name in GROUPS:
+            lines += ["", paint(GROUPS[name], "bold")]
+        usage = f"{name} {args}".strip()
+        lines.append("  " + paint(name, "accent") + paint(usage[len(name):].ljust(28 - len(name)), "dim")
+                     + " " + about)
+    return "\n".join(lines) + "\n" + KEYS
+
 
 MODE_NAMES = {"ask": "ask before edits", "auto": "auto-accept edits", "plan": "plan first"}
+MODE_COLORS = {"ask": "accent", "auto": "yellow", "plan": "cyan"}
 THINKING = ("on", "hidden", "off")
 
 LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
@@ -246,7 +259,7 @@ def command(session, line):
     if name in ("/exit", "/quit"):
         return False
     if name == "/help":
-        print(HELP)
+        print(help_text())
     elif name == "/status":
         require_repo(root)
         touched = set(session.touched())
@@ -434,9 +447,18 @@ def turn_summary(session, first, seconds):
         print(paint("Memory is nearly full. Use /compact, or /new for a new task.", "yellow"))
 
 
+def meter(share, size=8):
+    filled = min(size, max(1 if share > 0 else 0, round(share * size)))
+    return SYM["full"] * filled + SYM["empty"] * (size - filled)
+
+
 def status_line(session):
-    return (f"{MODE_NAMES[session.mode]} (Shift+Tab)  |  thinking {session.think} (Ctrl+T)  |  "
-            f"{session.client.model}  |  memory {session.memory():.0%}")
+    share = session.memory()
+    level = "red" if share >= 0.9 else "yellow" if share >= 0.7 else "dim"
+    return editor.Status(MODE_NAMES[session.mode], "shift+tab",
+                         [(session.client.model, "dim"), (f"thinking {session.think} (ctrl+t)", "dim"),
+                          (f"memory {meter(share)} {share:.0%}", level)],
+                         MODE_COLORS[session.mode])
 
 
 class Prompt:
@@ -525,23 +547,33 @@ def main(argv=None):
     session.auto_accept = args.auto_accept
     session.think = args.think
 
-    ui.banner(str(session.ws.root), model, args.model_url)
     problem = check_model(client)
-    if problem:
-        print(paint("Warning: " + problem, "red"))
-        print(paint("Is poc-tunnel running in another window? It shows the connection status.", "yellow"))
-    if not gitops.is_repo(session.ws.root):
-        print(paint("Not a git repository. Use /init to track changes.", "yellow"))
-
-    if session.instructions():
-        print(paint("Following the instructions in AGENTS.md.", "dim"))
-    if session.settings.check:
-        print(paint("Check command: " + session.settings.check, "dim"))
     try:
+        repo = gitops.is_repo(session.ws.root)
+        branch = (gitops.current_branch(session.ws.root) or "(detached)") if repo else ""
+    except (gitops.GitError, OSError):
+        repo, branch = False, ""
+    ui.banner(str(session.ws.root), model, not problem, branch)
+    notices = []
+    if problem:
+        notices += [(problem, "red"),
+                    ("Is poc-tunnel running in another window? It shows the connection status.", "yellow")]
+    if not repo:
+        notices.append(("Not a git repository. Use /init to track changes.", "yellow"))
+    if session.instructions():
+        notices.append(("Following the instructions in AGENTS.md.", "dim"))
+    if session.settings.check:
+        notices.append(("Check command: " + session.settings.check, "dim"))
+    try:
+        if not args.resume and earlier_sessions(session):
+            notices.append((f"Earlier session found {SYM['sep']} /resume to continue it", "dim"))
+        if notices:
+            print()
+        for text, color in notices:
+            for part in textwrap.wrap(text, width() - 3):
+                print("   " + paint(part, color))
         if args.resume:
             resume(session)
-        elif earlier_sessions(session):
-            print(paint("There is an earlier session for this folder: /resume to continue it.", "dim"))
     except OSError as e:
         print(paint(f"Error: {e}", "red"))
 

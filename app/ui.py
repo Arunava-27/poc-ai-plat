@@ -31,11 +31,13 @@ def _can_print(text):
         return False
 
 
-UNICODE = _can_print("╭╮╰╯─│●✓✗❯…⠋")
+UNICODE = _can_print("╭╮╰╯─│●✓✗❯…⠋◆·█░")
 SYM = ({"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "│", "dot": "●", "ok": "✓",
-        "no": "✗", "prompt": "❯", "sub": "└", "bullet": "•"} if UNICODE else
+        "no": "✗", "prompt": "❯", "sub": "└", "bullet": "•", "logo": "◆", "sep": "·", "full": "█",
+        "empty": "░", "more": "…"} if UNICODE else
        {"tl": "+", "tr": "+", "bl": "+", "br": "+", "h": "-", "v": "|", "dot": "*", "ok": "+",
-        "no": "x", "prompt": ">", "sub": "\\", "bullet": "-"})
+        "no": "x", "prompt": ">", "sub": "\\", "bullet": "-", "logo": "*", "sep": "|", "full": "#",
+       "empty": ".", "more": "..."})
 # braille spinners do not render in the old Windows console
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE and (os.name != "nt" or "WT_SESSION" in os.environ) else "|/-\\"
 
@@ -58,7 +60,8 @@ def paint(text, name):
 
 
 def width():
-    return max(40, min(shutil.get_terminal_size().columns, 100))
+    """The window, less the last column, which some Windows terminals wrap early."""
+    return max(40, min(shutil.get_terminal_size().columns - 1, 240))
 
 
 def box(lines, color="dim"):
@@ -238,7 +241,7 @@ class TerminalUI:
         while "\n" in self.buffer:
             line, self.buffer = self.buffer.split("\n", 1)
             self._line(line)
-        room = width() - 4
+        room = min(width() - 4, 110)  # prose stays readable in a very wide window
         while len(self.buffer) > room:  # long paragraphs appear before their newline does
             cut = self.buffer.rfind(" ", 0, room)
             cut = cut if cut > 0 else room
@@ -356,9 +359,18 @@ class TerminalUI:
                 return "always"
         return answer in ("y", "yes")
 
-    def banner(self, folder, model, url):
-        if len(folder) > width() - 16:
-            folder = "..." + folder[-(width() - 19):]
-        print(box([("poc-agent", "accent"), (f"folder  {folder}", None),
-                   (f"model   {model}  at {url}", "dim"),
-                   ("/ for commands, @ for files, Shift+Tab to switch mode", "dim")], "magenta"))
+    def banner(self, folder, model, connected, branch):
+        """Two lines: what this is and whether the model answers, then where we are."""
+        left = f" {SYM['logo']} poc-agent"
+        state = f"{SYM['dot']} {'connected' if connected else 'not connected'}"
+        model = clean(model)
+        gap = max(2, width() - len(left) - len(model) - len(state) - 3)
+        print()
+        print(style(left, "accent") + " " * gap + style(model, "bold") + "  "
+              + style(state, "green" if connected else "red"))
+        folder = clean(folder)
+        where = f"  {SYM['sep']}  git: {clean(branch)}" if branch else ""
+        room = width() - len(where) - 4
+        if len(folder) > room:
+            folder = SYM["more"] + folder[-(room - len(SYM["more"])):]
+        print(style("   " + folder + where, "dim"))
