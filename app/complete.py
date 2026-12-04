@@ -36,6 +36,7 @@ COMMANDS = [
     ("/resume", "[n]", "continue a saved conversation (default: the latest)", True),
     ("/doctor", "", "check the model server, git and settings", True),
     ("/requests", "[n]", "recent model requests: time, duration, tokens, errors", True),
+    ("/sandbox", "[on|off|image|test]", "run the agent's commands in a Docker container", True),
     ("/limits", "[name n|off]", "what one task may spend: requests, minutes, tokens", True),
     ("/tasks", "[n|stats]", "what each task did: tool calls, approvals and results", True),
     ("/help", "", "list the commands and keys", True),
@@ -46,7 +47,8 @@ CHOICES = {"/plan": ["on", "off"], "/mode": ["ask", "auto", "plan"], "/auto": ["
            "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"], "/check": ["now", "off"],
            "/permissions": ["allow", "deny", "share", "remove", "clear"], "/config": ["init", "set", "unset"],
            "/tasks": ["stats"],
-           "/limits": ["requests", "minutes", "tokens", "reset"]}
+           "/limits": ["requests", "minutes", "tokens", "reset"],
+           "/sandbox": ["on", "off", "image", "test"]}
 
 MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]*)|([^\s"]*))$')
 

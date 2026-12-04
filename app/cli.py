@@ -11,7 +11,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops, lifecycle, project, tasklog, tunnel
+from . import editor, gitops, lifecycle, project, sandbox, tasklog, tunnel
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from .llm import LLMClient, LLMError
@@ -229,6 +229,52 @@ def config_command(session, rest):
         print(paint("  " + clean(problem), "yellow"))
 
 
+def sandbox_command(session, rest):
+    """Show, switch or test the sandbox for this project's commands."""
+    session.reload_project()
+    settings = session.settings
+    action, _, value = rest.partition(" ")
+    value = value.strip()
+    required = session.project.values.get("sandbox") is True
+    if action in ("on", "off") and not value:
+        settings.sandbox_on = action == "on"
+    elif action == "image" and sandbox.IMAGE.fullmatch(value):
+        settings.sandbox_image = value
+    elif action == "test" and not value:
+        test_sandbox(session)
+        return
+    elif rest:
+        print("Use /sandbox, /sandbox on|off, /sandbox image <name> or /sandbox test.")
+        return
+    if rest:
+        settings.save()
+    box = session.sandbox()
+    if not box:
+        print("  Sandbox off: commands run directly on this computer.")
+    else:
+        why = f" (required by {project.NAME})" if required else ""
+        print(paint(f"  Sandbox on{why}, image: {clean(settings.sandbox_image or 'none chosen')}", "green"))
+        print(paint("  Commands see only this folder and have no network. .git is read-only.", "dim"))
+        problem = box.problem(session.ws.root)
+        if problem:
+            print(paint(f"  Commands will be refused: {clean(problem)}", "yellow"))
+    if action == "off" and required:
+        print(paint(f"  It stays on while {project.NAME} requires it.", "yellow"))
+
+
+def test_sandbox(session):
+    box = sandbox.Sandbox(session.settings.sandbox_image)
+    problem = box.problem(session.ws.root)
+    if problem:
+        print(paint(f"  Cannot test: {clean(problem)}", "red"))
+        return
+    print(paint("  Running harmless commands in the sandbox...", "dim"))
+    for what, good, output in sandbox.self_test(box, session.ws.root):
+        print(paint(f"  {SYM['ok'] if good else SYM['no']} {what}", "green" if good else "red"))
+        if output:
+            print(paint("    " + clean(output[:300]).replace("\n", "\n    "), "dim"))
+
+
 def limits_command(session, rest):
     """Show or change what one task may spend. Changes are remembered for every project."""
     session.reload_project()
@@ -432,6 +478,8 @@ def command(session, line):
         session.compact()
     elif name == "/autocompact":
         autocompact_command(session, rest)
+    elif name == "/sandbox":
+        sandbox_command(session, rest)
     elif name == "/limits":
         limits_command(session, rest)
     elif name == "/usage":
@@ -581,7 +629,8 @@ def show_tasks(log, number=None):
         for step in task.steps:
             print(f"  {clean(step.tool):<12} " + paint(f"{clean(step.status):<8}", STEP_COLORS.get(step.status, "yellow"))
                   + f" {clean(tasklog.short(step.target, max(20, width() - 26)))}")
-            notes = [step.decision if step.decision != "not needed" else "", step.detail]
+            notes = [step.decision if step.decision != "not needed" else "", step.detail,
+                     f"sandbox {step.sandbox}" if step.sandbox else ""]
             if any(notes):
                 print(paint("  " + " " * 22 + clean(f" {SYM['sep']} ".join(n for n in notes if n)), "dim"))
         if not task.steps:

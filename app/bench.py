@@ -151,6 +151,9 @@ TASKS = [
 ]
 
 
+TASK_LIMITS = {"requests": 30, "minutes": 4, "tokens": 20_000}
+
+
 class QuietUI:
     """Accepts edits, refuses commands, and remembers what the model said."""
 
@@ -236,6 +239,7 @@ def run_task(client, task, think):
         ui = QuietUI()
         session = Session(root, client, ui)
         session.think = think
+        session.own_limits = dict(TASK_LIMITS)  # one reply that never ends must not stop the whole run
         first, began = len(client.history), time.monotonic()
         session.send(task["prompt"])
         seconds = time.monotonic() - began

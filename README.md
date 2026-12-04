@@ -181,11 +181,57 @@ the agent.
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
 | `/doctor` | Check the model server and git, and send a test request |
 | `/requests [n]` | Recent model requests: duration, tokens, errors |
+| `/sandbox [on\|off\|image\|test]` | Run the agent's commands in a Docker container (see below) |
 | `/limits [name n\|off]` | What one task may spend (see below) |
 | `/tasks [n\|stats]` | What each task did: tool calls, approvals and results (see below) |
 | `/exit` | Quit |
 
 The agent never commits on its own.
+
+### Sandbox
+
+By default the agent's commands run directly on your computer, after you approve them. With the
+sandbox they run in a Docker container instead. It needs Docker running (Docker Desktop on
+Windows) and a Linux image with the tools your project uses, which you download once:
+
+```bash
+docker pull python:3.12-slim
+```
+
+Then, in `poc-agent`:
+
+```
+/sandbox image python:3.12-slim
+```
+
+```
+/sandbox on
+```
+
+```
+/sandbox test
+```
+
+`/sandbox test` runs harmless commands to confirm that the folder is visible, the network is off
+and `.git` cannot be written. Pick any image that suits the project, such as `node:22-slim` or
+`eclipse-temurin:21`.
+
+| In the sandbox | |
+| --- | --- |
+| Files | Only the project folder. `.git` and `.poc-agent.json` are read-only |
+| Network | None, so installing packages fails there. Build them into your image |
+| Limits | 2 CPUs, 2 GB of memory, 512 processes, no added privileges |
+| Commands | Run by `sh` in Linux, so Windows-only tools and builds do not work |
+| Check command | Runs in the sandbox too |
+| If it cannot be used | The command is refused. It is never run outside instead |
+
+It needs the folder to be a git repository. The setting and the image are yours, kept outside the
+project; a project file can require the sandbox (`/config set sandbox true`) but cannot choose the
+image or turn it off. After each command, git's configuration and hooks and the project file are
+compared with what they were, and put back if they changed.
+
+**What it does not protect:** a command can still change or delete files in the project, and code
+the agent wrote is not sandboxed when you run it yourself. Approvals work as before.
 
 ### Task states and limits
 
@@ -327,8 +373,9 @@ with keyboard input can only be allowed exactly as written.
 - A command pattern never covers commands containing `; & | < > $ ( ) %` and the like, or keyboard input.
 - Allowed commands still ask while auto-accept is on, after a web page was read, and after an edit
   was applied unasked in the same request, because the code they run has not been reviewed.
-- **These rules are not a sandbox.** They guard the agent's tools. A command you approve can read
-  or change anything you can, and a clever command can get around a `deny run` rule.
+- **These rules are not a sandbox.** They guard the agent's tools. Without the sandbox below, a
+  command you approve can read or change anything you can, and a clever command can get around a
+  `deny run` rule.
 
 ### Web pages
 
@@ -454,7 +501,7 @@ not cover how keys and colours behave in a real terminal.
 
 ## Limits (it is a POC)
 
-- Approved commands are **not sandboxed** and run with your user's permissions. Undo does not
-  revert what a command did.
+- Unless you turn the sandbox on, approved commands run with your user's permissions. Undo does
+  not revert what a command did, sandboxed or not.
 - File tools are confined to the opened folder and cannot touch `.git`.
 - A 9B model is far weaker than Claude: give it small, specific tasks.

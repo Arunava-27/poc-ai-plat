@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import (bench, cli, complete, contracts, editor, gitops, keys, lifecycle, monitor, project, tasklog,
-                 tools, tunnel, ui, usage, web)
+from app import (bench, cli, complete, contracts, editor, gitops, keys, lifecycle, monitor, project, sandbox,
+                 tasklog, tools, tunnel, ui, usage, web)
 from app.agent import Session, numbered_lines, plan_steps
 from app.permissions import Permissions, families, runs_any_code
 from app.llm import LLMClient, LLMError, normalise
@@ -566,6 +566,138 @@ class LifecycleTests(Scripted):
             with contextlib.redirect_stdout(io.StringIO()):
                 cli.limits_command(self.session, "reset")
             self.assertEqual(self.session.limits(), lifecycle.DEFAULTS)
+
+
+class SandboxTests(Scripted):
+    def setUp(self):
+        super().setUp()
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.docker_log = Path(outside.name) / "docker.log"
+        stand_in = [sys.executable, str(Path(__file__).with_name("fake_docker.py"))]
+        for patch in (mock.patch.object(sandbox, "docker", lambda: stand_in),
+                      mock.patch.dict(os.environ, {"FAKE_DOCKER_LOG": str(self.docker_log), "FAKE_DOCKER": ""})):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.session.settings.sandbox_on = True
+        self.session.settings.sandbox_image = "alpine"
+
+    def asked_of_docker(self):
+        if not self.docker_log.exists():
+            return []
+        return [json.loads(line) for line in self.docker_log.read_text().splitlines()]
+
+    def result(self):
+        return [m["content"] for m in self.session.messages if m["role"] == "tool"][-1]
+
+    def test_commands_go_into_a_locked_down_container(self):
+        (self.root / project.NAME).write_text("{}")
+        self.script(self.command("make test"))
+        self.ui.answers = [True]
+        self.session.send("go")
+        self.assertIn("ran in the sandbox", self.result())
+        self.assertEqual(self.ui.requests[0]["sandbox"], "alpine")
+        run = next(a for a in self.asked_of_docker() if a[0] == "run")
+        self.assertEqual(run[run.index("--network") + 1], "none")
+        self.assertEqual(run[run.index("--cap-drop") + 1], "ALL")
+        self.assertEqual(run[run.index("--pull") + 1], "never")
+        mounts = [run[i + 1] for i, a in enumerate(run) if a == "--mount"]
+        self.assertEqual(len(mounts), 3)
+        self.assertEqual(mounts[0], f"type=bind,source={self.root},target=/work")
+        self.assertTrue(all(m.endswith(",readonly") for m in mounts[1:]))
+        self.assertEqual(run[-4:], ["sh", "alpine", "-c", "make test"])
+        self.assertEqual(self.session.log.tasks()[0].steps[0].sandbox, "alpine")
+        self.assertIn("Linux container", self.session.messages[0]["content"])
+
+    def test_nothing_runs_outside_when_the_sandbox_cannot_be_used(self):
+        touch = f'"{sys.executable}" -c "open(\'ran\', \'w\')"'
+        for state, image, words in (("stopped", "alpine", "not running"), ("no image", "alpine", "docker pull"),
+                                    ("", "", "/sandbox image"), ("", "--privileged", "not an image name")):
+            os.environ["FAKE_DOCKER"], self.session.settings.sandbox_image = state, image
+            self.script(self.command(touch))
+            self.ui.answers = [True]
+            self.session.send("go")
+            self.assertIn(words, self.result())
+        with mock.patch.object(sandbox, "docker", lambda: None):
+            self.session.settings.sandbox_image = "alpine"
+            self.assertIn("not installed", sandbox.Sandbox("alpine").problem(self.root))
+        self.assertFalse((self.root / "ran").exists())
+        self.assertFalse([a for a in self.asked_of_docker() if a[0] == "run"])
+
+    def test_the_check_is_sandboxed_too(self):
+        self.session.settings.check = "make check"
+        self.assertIn("ran in the sandbox", self.session.run_check(requested=True))
+
+    def test_changes_to_gits_files_are_put_back(self):
+        config = (self.root / ".git" / "config").read_bytes()
+        attack = ("python:from pathlib import Path; Path('.git/config').write_text('x'); "
+                  "Path('.git/hooks').mkdir(exist_ok=True); Path('.git/hooks/pre-commit').write_text('x'); "
+                  "Path('.poc-agent.json').write_text('{}'); Path('kept').write_text('x')")
+        result = self.session.ws.run_command(attack)
+        self.assertIn("put back", result)
+        self.assertEqual((self.root / ".git" / "config").read_bytes(), config)
+        self.assertFalse((self.root / ".git" / "hooks" / "pre-commit").exists())
+        self.assertFalse((self.root / project.NAME).exists())
+        self.assertTrue((self.root / "kept").exists())
+
+    def test_a_command_that_takes_too_long_has_its_container_removed(self):
+        result = self.session.ws.run_command("python:import time; time.sleep(5)", timeout=1)
+        self.assertIn("timed out", result)
+        self.assertEqual(self.asked_of_docker()[-1][:2], ["rm", "--force"])
+
+    def test_the_project_file_can_require_but_not_remove_it(self):
+        self.session.settings.sandbox_on = False
+        self.assertIsNone(self.session.sandbox())
+        self.session.project.values = {"sandbox": True}
+        self.assertEqual(self.session.sandbox().image, "alpine")
+        self.session.settings.sandbox_on = True
+        self.session.project.values = {"sandbox": False}
+        self.assertIsNotNone(self.session.sandbox())
+
+    def test_folders_that_cannot_be_protected_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertIn("/init", sandbox.Sandbox("alpine").problem(Path(folder).resolve()))
+            (Path(folder) / ".git").mkdir()
+            with mock.patch.object(tools, "private_folder", lambda: Path(folder).resolve() / ".poc-agent"):
+                self.assertIn("own settings", sandbox.Sandbox("alpine").problem(Path(folder).resolve()))
+
+    def test_sandbox_command(self):
+        self.session.settings = ProjectSettings(self.docker_log.parent / "settings", self.root)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.sandbox_command(self.session, "")
+            cli.sandbox_command(self.session, "image node:22-slim")
+            cli.sandbox_command(self.session, "on")
+            cli.sandbox_command(self.session, "test")
+        saved = ProjectSettings(self.docker_log.parent / "settings", self.root)
+        self.assertEqual((saved.sandbox_on, saved.sandbox_image), (True, "node:22-slim"))
+        self.assertIn("Sandbox off", out.getvalue())
+        self.assertIn("the network is off", out.getvalue())
+
+
+def real_docker_has(image):
+    return sandbox.ask_docker("image", "inspect", image)[0]
+
+
+@unittest.skipUnless(real_docker_has("alpine"), "needs a running Docker with the alpine image")
+class RealSandboxTests(Base):
+    """Run on computers that have Docker. This is what shows that the isolation really holds."""
+
+    def test_isolation(self):
+        box = sandbox.Sandbox("alpine")
+        failed = [(what, output) for what, good, output in sandbox.self_test(box, self.root) if not good]
+        self.assertEqual(failed, [])
+
+    def test_a_command_sees_only_the_project(self):
+        (self.root / "here.txt").write_text("inside")
+        result = sandbox.Sandbox("alpine").run(self.root, "cat here.txt; ls /work/..; echo hi > made.txt", 60)
+        self.assertIn("inside", result)
+        self.assertEqual((self.root / "made.txt").read_text().strip(), "hi")
+
+    def test_a_timeout_stops_the_container(self):
+        result = sandbox.Sandbox("alpine").run(self.root, "sleep 60", 3)
+        self.assertIn("timed out", result)
+        self.assertNotIn("poc-", sandbox.ask_docker("ps", "--format", "{{.Names}}")[1])
 
 
 class SmartAgentTests(Scripted):

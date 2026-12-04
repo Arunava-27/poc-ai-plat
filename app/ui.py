@@ -489,6 +489,8 @@ class TerminalUI:
             print(box(lines, "yellow"))
             if request.get("unreviewed"):
                 web = "Asking because edits are being applied without your review."
+            if request.get("sandbox"):
+                print(paint(f"It will run in the sandbox ({clean(request['sandbox'])}).", "dim"))
             for note in (request.get("note"), web):
                 if note:
                     print(paint(note, "dim"))

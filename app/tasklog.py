@@ -28,6 +28,7 @@ class Step:
     status: Status = "ok"
     detail: str = ""  # why it failed, or the exit code
     seconds: float = 0.0  # including any time spent waiting for the user
+    sandbox: str = ""  # the image a command ran in, if it was sandboxed
 
 
 @dataclass

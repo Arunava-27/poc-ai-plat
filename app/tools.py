@@ -72,6 +72,7 @@ class Workspace:
         self.root = Path(root).resolve()
         self.skip = SKIP_DIRS
         self.denies = lambda kind, path: None  # the rule forbidding "read" or "edit" of a path
+        self.sandbox = lambda: None  # the Sandbox that commands must run in, or None
 
     def resolve(self, path):
         full = (self.root / (path or ".")).resolve()
@@ -191,39 +192,53 @@ class Workspace:
         full.write_bytes(after.encode("utf-8"))
 
     def run_command(self, command, timeout=120, input=""):
+        box = self.sandbox()
+        if box:
+            return box.run(self.root, command, timeout, input)
         bash = bash_override()
         if os.name == "nt" and not bash and "\n" in command.strip():
             # cmd.exe silently runs only the first line and can still report success
             raise ToolError("Commands must be a single line. Use the input argument for keyboard input.")
-        if input and not input.endswith("\n"):
-            input += "\n"
-        data = input.encode("utf-8") if input else None
         args, env = command, None
         if bash:
             # handed over in a variable, so that Windows argument quoting cannot alter it
             args, env = [bash, "-c", 'eval "$POC_COMMAND"'], {**os.environ, "POC_COMMAND": command}
-        proc = subprocess.Popen(
-            args, shell=not bash, env=env, cwd=self.root, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
-        )
-        deadline = time.monotonic() + timeout
-        try:
-            while True:
-                try:  # short waits, so that Ctrl+C is noticed on Windows too
-                    output, _ = proc.communicate(data, timeout=0.5)
-                    break
-                except subprocess.TimeoutExpired:
-                    data = None  # already handed over; it must not be passed twice
-                    if time.monotonic() >= deadline:
-                        kill_tree(proc)
-                        output, _ = proc.communicate()
-                        return f"Command timed out after {timeout}s.\n" + readable(output)
-        except KeyboardInterrupt:
-            # on Linux the command has its own process group, so Ctrl+C does not reach it by itself
-            kill_tree(proc)
-            proc.communicate()
-            raise
-        return f"exit code {proc.returncode}\n" + readable(output)
+        return execute(args, self.root, timeout, input, shell=not bash, env=env)
+
+
+def execute(args, cwd, timeout, input="", shell=False, env=None, stopped=None):
+    """Run a program and describe how it ended. stopped() is called if it had to be killed."""
+    if input and not input.endswith("\n"):
+        input += "\n"
+    data = input.encode("utf-8") if input else None
+    proc = subprocess.Popen(
+        args, shell=shell, env=env, cwd=cwd, stdin=subprocess.PIPE if data else subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True,
+    )
+
+    def kill():
+        kill_tree(proc)
+        if stopped:
+            stopped()
+
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:  # short waits, so that Ctrl+C is noticed on Windows too
+                output, _ = proc.communicate(data, timeout=0.5)
+                break
+            except subprocess.TimeoutExpired:
+                data = None  # already handed over; it must not be passed twice
+                if time.monotonic() >= deadline:
+                    kill()
+                    output, _ = proc.communicate()
+                    return f"Command timed out after {timeout}s.\n" + readable(output)
+    except KeyboardInterrupt:
+        # on Linux the command has its own process group, so Ctrl+C does not reach it by itself
+        kill()
+        proc.communicate()
+        raise
+    return f"exit code {proc.returncode}\n" + readable(output)
 
 
 def diff_text(path, before, after):
