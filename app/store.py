@@ -10,10 +10,14 @@ from pathlib import Path
 KEEP = 30  # sessions kept per project
 
 
+def project_key(project):
+    """A short, stable file name for a project folder."""
+    return hashlib.sha256(os.path.normcase(str(project)).encode()).hexdigest()[:16]
+
+
 class SessionStore:
     def __init__(self, base, project):
-        key = hashlib.sha256(os.path.normcase(str(project)).encode()).hexdigest()[:16]
-        self.folder = Path(base) / key
+        self.folder = Path(base) / project_key(project)
 
     def new_id(self):
         return time.strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:4]

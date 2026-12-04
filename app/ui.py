@@ -40,7 +40,7 @@ SYM = ({"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "�
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE and (os.name != "nt" or "WT_SESSION" in os.environ) else "|/-\\"
 
 LABELS = {"list_files": "List", "read_file": "Read", "search": "Search", "write_file": "Write",
-          "edit_file": "Edit", "run_command": "Run"}
+          "edit_file": "Edit", "run_command": "Run", "check": "Check", "propose_plan": "Plan"}
 
 
 def clean(text):
@@ -174,7 +174,7 @@ class Spinner:
             sys.stdout.flush()
 
 
-def ask(question):
+def ask(question, lower=True):
     if sys.stdin.isatty():  # keys typed while waiting must not approve anything
         if os.name == "nt":
             while msvcrt.kbhit():
@@ -182,7 +182,8 @@ def ask(question):
         else:
             termios.tcflush(sys.stdin, termios.TCIFLUSH)
     try:
-        return input(question).strip().lower()
+        answer = input(question).strip()
+        return answer.lower() if lower else answer
     except EOFError:
         print()
         return ""
@@ -288,6 +289,8 @@ class TerminalUI:
             print("\n" + paint(f"{SYM['no']} {event['text']}", "red"))
         elif kind == "tool":
             self._tool(event)
+        elif kind == "plan":
+            self._plan(event["steps"], event["current"])
 
     def _tool(self, event):
         label = LABELS.get(event["name"], event["name"])
@@ -306,6 +309,28 @@ class TerminalUI:
                 lead = SYM["sub"] if number == 0 else " "
                 print(paint(f"  {lead} {line}", "dim"))
 
+    def _plan(self, steps, current):
+        """The checklist: done, in progress and still to do."""
+        done = current >= len(steps)
+        print("\n" + style("Plan finished" if done else f"Step {current + 1} of {len(steps)}", "bold"))
+        for number, step in enumerate(steps):
+            mark, color = ((SYM["ok"], "green") if number < current else
+                           (SYM["dot"], "accent") if number == current else (SYM["bullet"], "dim"))
+            text = clean(step).replace("\n", " ")
+            if len(text) > width() - 8:
+                text = text[:width() - 11] + "..."
+            print(f"  {style(mark, color)} {style(text, 'dim') if number != current else text}")
+
+    def review_plan(self, steps):
+        """True to start, False to cancel, or a text saying what to change."""
+        self.idle()
+        print("\n" + style(SYM["dot"], "accent") + " " + style("Proposed plan", "bold"))
+        print(box([(f"{n}. {step}", None) for n, step in enumerate(steps, 1)], "magenta"))
+        answer = ask(style("Start?  [y] yes  [N] cancel, or type what to change: ", "bold"), lower=False)
+        if answer.lower() in ("y", "yes"):
+            return True
+        return False if answer.lower() in ("", "n", "no") else answer
+
     def approve(self, request):
         self.idle()
         if request["type"] == "edit":
@@ -323,7 +348,12 @@ class TerminalUI:
                 lines.append(("with this typed into it:", "dim"))
                 lines += [("  " + line, "cyan") for line in request["input"].rstrip("\n").split("\n")]
             print(box(lines, "yellow"))
-            answer = ask(style("Run it?  [y] yes  [N] no: ", "bold"))
+            if request.get("note"):
+                print(paint(request["note"], "dim"))
+            always = "  [a] always allow in this project" if request.get("can_allow") else ""
+            answer = ask(style(f"Run it?  [y] yes  [N] no{always}: ", "bold"))
+            if answer == "a" and always:
+                return "always"
         return answer in ("y", "yes")
 
     def banner(self, folder, model, url):

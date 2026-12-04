@@ -71,7 +71,7 @@ agent's commands run in `cmd.exe`.
 From this repository:
 
 ```bash
-mkdir -p ~/.local/bin && ln -s "$PWD/poc-agent" "$PWD/poc-tunnel" ~/.local/bin/
+mkdir -p ~/.local/bin && ln -s "$PWD/poc-agent" "$PWD/poc-tunnel" "$PWD/poc-bench" ~/.local/bin/
 ```
 
 (`~/.local/bin` must be on your `PATH`.)
@@ -117,7 +117,7 @@ You can also pass the folder: `poc-agent path/to/project`.
 | Option | Meaning |
 | --- | --- |
 | `--model-url` / `MODEL_URL` | Any OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`) |
-| `--model` / `MODEL_NAME` | Model name on that server (default `qwen3.5:9b`) |
+| `--model` / `MODEL_NAME` | Model on that server (default: the one chosen with `/model`, else `qwen3.5:9b`) |
 | `MODEL_API_KEY` | Sent as a bearer token, if your server needs one |
 | `--auto-accept` | Accept edits without asking |
 | `-c` / `--continue` | Continue the latest session for the folder |
@@ -131,9 +131,15 @@ Type a request at the `>` prompt. Every edit is shown as a diff: `y` accepts, En
 
 | Command | Does |
 | --- | --- |
+| `/plan <request>`, `/plan on\|off` | Agree on numbered steps first (see below) |
+| `/check <command>`, `/check now\|off` | Command to run after the agent's edits |
+| `/allowed`, `/allowed remove <n>\|clear` | Commands that run in this project without asking |
+| `/model [n\|name]` | List the models on the server, or switch |
+| `/compact` | Summarise the conversation to free up context |
+| `/branch [name]`, `/merge <branch>` | List, create or switch branches; merge one into the current one |
 | `/status`, `/diff [file]` | Show uncommitted changes |
-| `/commit <message>` | Commit the files the agent edited |
-| `/commit-all <message>` | Commit every changed file in the folder |
+| `/commit [message]` | Commit the files the agent edited; without a message the model drafts one |
+| `/commit-all [message]` | Commit every changed file in the folder |
 | `/log` | Recent commits |
 | `/undo` | Restore files the agent edited in its last turn, unless you changed them since |
 | `/auto on\|off` | Toggle auto-accept for edits |
@@ -147,6 +153,35 @@ Type a request at the `>` prompt. Every edit is shown as a diff: `y` accepts, En
 
 The agent never commits on its own.
 
+### Plan mode
+
+`/plan add a settings page` lets the agent read the code and propose 2 to 8 steps. Nothing can
+change while it plans. Answer `y` to start, Enter to cancel, or type what to change. The steps are
+then done one at a time with a checklist, and one `/undo` reverts them all.
+
+### Automatic check
+
+Set a command that tells whether the project still works:
+
+```
+/check python -m unittest
+```
+
+After a request in which the agent edited files, it runs. If it fails, the output goes back to the
+agent to fix, up to three times.
+
+### Running without being asked
+
+Two things skip the approval question: the check command, and commands you answered with `a`
+("always allow in this project"), which must match exactly, including keyboard input. Both run the
+project's code, which the agent may have edited, so **when edits are auto-accepted you are asked
+anyway**. These settings live in `~/.poc-agent/projects/`, outside your project.
+
+### Long conversations
+
+When the history nears the context limit, older conversation is replaced by a summary the model
+writes. `/compact` does it on demand. Details can get lost; use `/new` for an unrelated task.
+
 - **Streaming:** replies appear as the model writes them. A tool call (such as writing a large
   file) arrives in one piece, so the spinner runs until it is ready.
 - **`@file`:** mention `@path/to/file` in a prompt to attach its content.
@@ -156,6 +191,31 @@ The agent never commits on its own.
   run or asked again in the same turn. After three such repeats the turn stops.
 - **Sessions** are saved under `~/.poc-agent/sessions/`. They contain your prompts, the file
   contents the agent read and the before/after text used by undo. The newest 30 per folder are kept.
+
+## Models
+
+Add models on the **model machine** with `ollama pull <name>`, then switch in the agent with
+`/model`. To compare them on four small tasks (pass or fail, time, tokens, share on the GPU):
+
+```bash
+poc-bench
+```
+
+or only some: `poc-bench qwen3.5:9b qwen3.5:4b`. Add `--think off` to compare without thinking.
+Edits are accepted and the model's commands refused, but **judging a task runs the Python the model
+wrote**, with your user's permissions. Four tasks are a quick smoke test, not a ranking.
+
+Measured on the RTX 3050 8 GB with a 16k context, one run of each, total time for the four tasks:
+
+| Model | Passed | Thinking off | Thinking on | On GPU |
+| --- | --- | --- | --- | --- |
+| `qwen3.5:4b` | 4/4 both | 28 s | 52 s | 100% |
+| `qwen3.5:9b` (default) | 4/4 both | 40 s | 97 s | 88-100% |
+| `mimo-v2.6:9b` | 4/4 both | 63 s | 48 s | 88-100% |
+| `granite4.2:8b` | 4/4 both | 232 s | 904 s | 80% |
+
+Times include loading each model and vary from run to run (the answers differ in length). All four
+passed every task, so this separates them on speed only.
 
 ## Monitoring
 

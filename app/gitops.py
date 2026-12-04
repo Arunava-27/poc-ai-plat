@@ -60,6 +60,35 @@ def commit(root, message, paths):
     git(root, "commit", "-m", message, "--", *literal)
 
 
+def current_branch(root):
+    return git(root, "branch", "--show-current").strip()
+
+
+def branches(root):
+    return git(root, "branch", "--format=%(refname:short)").split()
+
+
+def switch(root, name):
+    """Switch to a branch, creating it if needed. Returns True if it was created."""
+    if name.startswith("-"):
+        raise GitError("Not a valid branch name.")
+    git(root, "check-ref-format", "--branch", name)
+    new = name not in branches(root)
+    git(root, "switch", *(["-c"] if new else []), name)
+    return new
+
+
+def merge(root, name):
+    """Merge a local branch into the current one. A conflicting merge is undone."""
+    if name not in branches(root):
+        raise GitError(f"No such branch: {name}")
+    try:
+        git(root, "merge", "--no-edit", name)
+    except GitError as e:
+        git(root, "merge", "--abort", ok=(0, 128))
+        raise GitError(f"The merge failed and was undone: {e}") from e
+
+
 def log(root, limit=20):
     out = git(root, "log", f"-{limit}", "--pretty=format:%h%x1f%s%x1f%cr", "--", ".", ok=(0, 128))
     return [dict(zip(("hash", "subject", "when"), line.split("\x1f"))) for line in out.splitlines() if line]

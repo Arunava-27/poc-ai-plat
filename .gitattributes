@@ -3,3 +3,4 @@
 poc-agent text eol=lf
 poc-tunnel text eol=lf
 poc-monitor text eol=lf
+poc-bench text eol=lf

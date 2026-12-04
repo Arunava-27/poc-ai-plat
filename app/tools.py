@@ -74,6 +74,12 @@ SPECS = [
 ]
 
 EDIT_TOOLS = {"write_file", "edit_file"}
+READ_TOOLS = {"list_files", "read_file", "search"}
+
+# offered instead of the tools that change things while the agent is planning
+PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS] + [
+    _spec("propose_plan", "Show the user your plan: 2 to 8 short steps, in order.",
+          {"steps": {"type": "array", "items": _str}}, ["steps"])]
 
 
 class Workspace:

@@ -21,12 +21,12 @@ class LLMClient:
         self.log_path = log_path
         self.history = []  # one record per chat request, newest last
 
-    def _open(self, path, payload=None, timeout=None):
+    def _open(self, path, payload=None, timeout=None, base=None):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
         data = json.dumps(payload).encode() if payload is not None else None
-        req = urllib.request.Request(self.base_url + path, data=data, headers=headers)
+        req = urllib.request.Request((base or self.base_url) + path, data=data, headers=headers)
         try:
             return urllib.request.urlopen(req, timeout=timeout or self.timeout)
         except urllib.error.HTTPError as e:
@@ -38,9 +38,9 @@ class LLMClient:
     def _unreachable(self, error):
         return LLMError(f"Cannot talk to model server at {self.base_url}: {error}")
 
-    def _request(self, path, payload=None, timeout=None):
+    def _request(self, path, payload=None, timeout=None, base=None):
         try:
-            with self._open(path, payload, timeout) as resp:
+            with self._open(path, payload, timeout, base) as resp:
                 return json.load(resp)
         except (OSError, ValueError, http.client.HTTPException) as e:
             raise self._unreachable(e) from e
@@ -87,6 +87,24 @@ class LLMClient:
     def list_models(self):
         data = self._request("/models", timeout=5)
         return [m.get("id") for m in data.get("data", [])]
+
+    def describe_models(self):
+        """[{name, size, tools}] for the models on the server. size and tools are None if unknown."""
+        native = self.base_url.removesuffix("/v1")  # Ollama's own API, which says more
+        try:
+            sizes = {m.get("name"): m.get("size") for m in
+                     self._request("/api/tags", timeout=5, base=native).get("models", [])}
+        except (LLMError, AttributeError):
+            sizes = {}
+        return [{"name": name, "size": sizes.get(name), "tools": self.supports_tools(name) if sizes else None}
+                for name in self.list_models()]
+
+    def supports_tools(self, name):
+        try:
+            shown = self._request("/api/show", {"model": name}, 5, self.base_url.removesuffix("/v1"))
+            return "tools" in shown["capabilities"]
+        except (LLMError, KeyError, TypeError):
+            return None
 
     def chat(self, messages, tools, on_delta=None, think=True):
         """Ask for the next reply. With on_delta(kind, text) the reply is streamed."""

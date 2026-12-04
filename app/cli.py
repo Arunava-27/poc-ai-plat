@@ -12,16 +12,27 @@ from pathlib import Path
 from . import gitops
 from .agent import Session
 from .llm import LLMClient, LLMError
+from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore
-from .tools import bash_override
+from .tools import bash_override, clip
 from .ui import SYM, TerminalUI, ask, clean, format_diff, paint, read_prompt
 
 HELP = """Type what you want built or changed.
 
+  /plan <request>    agree on numbered steps first, then do them one by one
+  /plan on|off       plan every request
+  /check <command>   run this after the agent's edits; failures go back to the agent
+  /check [now|off]   show, run or remove the check command
+  /allowed [clear]   commands that run here without asking (/allowed remove <n>)
+  /model [n|name]    list the models on the server, or switch
+  /compact           summarise the conversation to free up context
+
   /status            changed files (* = edited by the agent)
   /diff [file]       show uncommitted changes
-  /commit <message>  commit the files the agent edited
-  /commit-all <msg>  commit every changed file in this folder
+  /commit [message]  commit the files the agent edited (no message: the model drafts one)
+  /commit-all [msg]  commit every changed file in this folder
+  /branch [name]     list branches, or switch to one (created if new)
+  /merge <branch>    merge a branch into the current one
   /log               recent commits
   /undo              revert the agent's edits from its last turn
   /auto on|off       accept edits without asking (commands always ask)
@@ -40,6 +51,9 @@ Ctrl+C stops the agent while it works."""
 
 LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
 SESSIONS_PATH = Path.home() / ".poc-agent" / "sessions"
+PROJECTS_PATH = Path.home() / ".poc-agent" / "projects"
+CONFIG_PATH = Path.home() / ".poc-agent" / "config.json"
+DEFAULT_MODEL = "qwen3.5:9b"
 
 
 def require_repo(root):
@@ -47,23 +61,149 @@ def require_repo(root):
         raise gitops.GitError("This folder is not a git repository. Use /init to create one.")
 
 
+def draft_message(session, found):
+    """Ask the model for a commit message describing these changes."""
+    diffs = "".join(gitops.diff(session.ws.root, c["path"], c["status"]) for c in found)
+    session.ui.thinking("writing a commit message")
+    try:
+        text, _ = session.client.chat([
+            {"role": "system", "content": "Write a git commit message for this diff: one line, under 70 "
+                                          "characters, imperative mood. Reply with the message only."},
+            {"role": "user", "content": clip(diffs, 6000)}], [], think=False)
+    except LLMError as e:
+        print(paint(f"Could not draft a message: {e}", "red"))
+        return ""
+    finally:
+        session.ui.idle()
+    lines = [line.strip().strip("`\"'") for line in text.splitlines() if line.strip().strip("`")]
+    return lines[0][:100] if lines else ""
+
+
 def do_commit(session, message, everything):
     root = session.ws.root
     require_repo(root)
-    changed = [c["path"] for c in gitops.changes(root)]
-    paths = changed if everything else [p for p in changed if p in session.touched()]
+    changed = gitops.changes(root)
+    found = changed if everything else [c for c in changed if c["path"] in session.touched()]
+    paths = [c["path"] for c in found]
     if not paths:
-        print("No agent edits to commit. Use /commit-all <message> for other changes."
+        print("No agent edits to commit. Use /commit-all for other changes."
               if changed else "Working tree is clean.")
-        return
-    if not message:
-        print("Give a message, for example: /commit add login page")
         return
     for path in paths:
         print("    " + clean(path))
-    if ask(f"Commit these {len(paths)} file(s)? [y/N]: ") in ("y", "yes"):
-        gitops.commit(root, message, paths)
-        print(paint("Committed: " + message, "green"))
+    if message:
+        if ask(f"Commit these {len(paths)} file(s)? [y/N]: ") not in ("y", "yes"):
+            return
+    else:
+        message = draft_message(session, found)
+        if not message:
+            print("Give a message, for example: /commit add login page")
+            return
+        print("  message: " + paint(message, "bold"))
+        answer = ask(f"Commit these {len(paths)} file(s)? [y] yes  [N] no, or type a better message: ",
+                     lower=False)
+        if answer.lower() in ("", "n", "no"):
+            return
+        if answer.lower() not in ("y", "yes"):
+            message = answer
+    gitops.commit(root, message, paths)
+    print(paint("Committed: " + message, "green"))
+
+
+def branch_command(session, name):
+    root = session.ws.root
+    require_repo(root)
+    if not name:
+        current = gitops.current_branch(root)
+        for branch in gitops.branches(root) or [current]:
+            print(f"  {'*' if branch == current else ' '} {clean(branch)}")
+        return
+    created = gitops.switch(root, name)
+    print(paint(f"{'Created and switched' if created else 'Switched'} to branch {name}.", "green"))
+
+
+def merge_command(session, name):
+    root = session.ws.root
+    require_repo(root)
+    if not name:
+        print("Say which branch to merge, for example: /merge my-feature")
+        return
+    current = gitops.current_branch(root)
+    if ask(f"Merge {clean(name)} into {clean(current)}? [y/N]: ") in ("y", "yes"):
+        gitops.merge(root, name)
+        print(paint(f"Merged {name} into {current}.", "green"))
+
+
+def check_command(session, rest):
+    settings = session.settings
+    if rest == "off":
+        settings.check = ""
+        settings.save()
+        print("No check command for this project.")
+    elif rest in ("", "now"):
+        if not settings.check:
+            print("No check command. Set one, for example: /check python -m unittest")
+        elif rest == "now":
+            try:
+                session.run_check(requested=True)
+            finally:
+                session.ui.idle()
+        else:
+            print("Check command: " + clean(settings.check))
+    else:
+        settings.check = rest
+        settings.save()
+        print("After the agent edits files, this runs without asking: " + clean(rest))
+
+
+def allowed_command(session, rest):
+    settings = session.settings
+    action, _, number = rest.partition(" ")
+    if action == "clear":
+        settings.allowed = []
+        settings.save()
+    elif action == "remove" and number.isdigit() and 1 <= int(number) <= len(settings.allowed):
+        del settings.allowed[int(number) - 1]
+        settings.save()
+    elif rest:
+        print("Use /allowed, /allowed remove <n> or /allowed clear.")
+        return
+    if not settings.allowed:
+        print("No command runs without asking in this project.")
+    for number, (command_text, typed) in enumerate(settings.allowed, 1):
+        extra = f"   (typed: {typed!r})" if typed else ""
+        print(f"  {number:>2}  {clean(command_text)}{clean(extra)}")
+
+
+def model_command(session, choice):
+    client = session.client
+    try:
+        models = client.describe_models()
+    except LLMError as e:
+        print(paint(str(e), "red"))
+        return
+    if not choice:
+        for number, m in enumerate(models, 1):
+            size = f"{m['size'] / 1e9:5.1f} GB" if m["size"] else ""
+            note = paint("  cannot use tools", "red") if m["tools"] is False else ""
+            print(f"  {number:>2} {'*' if m['name'] == client.model else ' '} {clean(m['name']):<28} {size}{note}")
+        print(paint("  /model <number or name> to switch. New models: ollama pull on the model machine.", "dim"))
+        return
+    names = [m["name"] for m in models]
+    if choice.isdigit() and 1 <= int(choice) <= len(names):
+        choice = names[int(choice) - 1]
+    if choice not in names:
+        print("That model is not on the server. See /model.")
+        return
+    if models[names.index(choice)]["tools"] is False:
+        print(paint(f"{choice} cannot use tools, so the agent could not work with it.", "red"))
+        return
+    client.model = choice
+    try:
+        write_json(CONFIG_PATH, {**read_json(CONFIG_PATH), "model": choice})
+    except OSError:
+        pass  # the switch still holds for this run
+    print(paint(f"Now using {choice}. The first reply is slower while it loads.", "green"))
 
 
 def command(session, line):
@@ -79,6 +219,7 @@ def command(session, line):
         require_repo(root)
         touched = set(session.touched())
         found = gitops.changes(root)
+        print(paint(f"  on branch {gitops.current_branch(root) or '(detached)'}", "dim"))
         for c in found:
             print(f"  {c['status']:>2} {'*' if c['path'] in touched else ' '} {clean(c['path'])}")
         if not found:
@@ -92,6 +233,26 @@ def command(session, line):
             print("No changes.")
     elif name in ("/commit", "/commit-all"):
         do_commit(session, rest, name == "/commit-all")
+    elif name == "/branch":
+        branch_command(session, rest)
+    elif name == "/merge":
+        merge_command(session, rest)
+    elif name == "/plan" and rest in ("on", "off"):
+        session.plan_mode = rest == "on"
+        print("Planning every request is " + rest)
+    elif name == "/plan":
+        if rest:
+            session.plan(rest)
+        else:
+            print("Say what to plan, for example: /plan add input validation")
+    elif name == "/check":
+        check_command(session, rest)
+    elif name == "/allowed":
+        allowed_command(session, rest)
+    elif name == "/model":
+        model_command(session, rest)
+    elif name == "/compact":
+        session.compact()
     elif name == "/log":
         require_repo(root)
         entries = gitops.log(root)
@@ -238,7 +399,7 @@ def main(argv=None):
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder", nargs="?", default=".", help="project folder (default: current)")
     p.add_argument("--model-url", default=os.environ.get("MODEL_URL", "http://127.0.0.1:11434/v1"))
-    p.add_argument("--model", default=os.environ.get("MODEL_NAME", "qwen3.5:9b"))
+    p.add_argument("--model", help=f"default: the one chosen with /model, else {DEFAULT_MODEL}")
     p.add_argument("--auto-accept", action="store_true", help="accept edits without asking")
     p.add_argument("-c", "--continue", dest="resume", action="store_true",
                    help="continue the latest session for this folder")
@@ -253,13 +414,17 @@ def main(argv=None):
     root = Path(args.folder).expanduser()
     if not root.is_dir():
         p.error(f"not a folder: {args.folder}")
-    client = LLMClient(args.model_url, args.model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
+    model = (args.model or os.environ.get("MODEL_NAME") or read_json(CONFIG_PATH).get("model")
+             or DEFAULT_MODEL)
+    client = LLMClient(args.model_url, model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
     ui = TerminalUI()
-    session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()))
+    session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()),
+                                   ProjectSettings(PROJECTS_PATH, root.resolve()))
+    session.budget = int(args.context * 2.2)  # characters of history that fit beside a reply
     session.auto_accept = args.auto_accept
     session.think = args.think
 
-    ui.banner(str(session.ws.root), args.model, args.model_url)
+    ui.banner(str(session.ws.root), model, args.model_url)
     problem = check_model(client)
     if problem:
         print(paint("Warning: " + problem, "red"))
@@ -269,6 +434,8 @@ def main(argv=None):
 
     if session.instructions():
         print(paint("Following the instructions in AGENTS.md.", "dim"))
+    if session.settings.check:
+        print(paint("Check command: " + session.settings.check, "dim"))
     try:
         if args.resume:
             resume(session)
@@ -290,11 +457,14 @@ def main(argv=None):
             continue
         try:
             if line.startswith("/"):
+                first, began = len(client.history), time.monotonic()
                 if not command(session, line):
                     return
+                if line.startswith("/plan "):
+                    turn_summary(client, first, time.monotonic() - began, args.context)
             else:
                 first, began = len(client.history), time.monotonic()
-                session.send(line)
+                (session.plan if session.plan_mode else session.send)(line)
                 turn_summary(client, first, time.monotonic() - began, args.context)
         except KeyboardInterrupt:
             print()

@@ -5,6 +5,7 @@ import re
 
 from . import tools
 from .llm import LLMError
+from .settings import ProjectSettings
 
 MAX_STEPS = 25
 HISTORY_BUDGET = 36_000  # characters; roughly 10k tokens, leaves room in a 16k context
@@ -12,6 +13,18 @@ MAX_BLOCKED = 3  # give up on a turn after this many blocked repeats
 INSTRUCTIONS_FILE = "AGENTS.md"
 INSTRUCTIONS_LIMIT = 4000
 ATTACH_LIMIT = 12_000  # characters of @file content per prompt
+MAX_FIXES = 3  # attempts to repair a failing check before giving up
+MAX_PLAN_STEPS = 10
+COMPACT_AT = 0.7  # share of the history budget at which old turns are summarised
+
+PLAN_REQUEST = """
+
+Plan this first. Look at the project with the read tools if you need to, then call propose_plan with
+2 to 8 short, concrete steps. Do not change anything yet."""
+
+SUMMARY_PROMPT = """Summarise this coding session so that work can continue without the original text.
+Include: what the user wants, which files were created or changed and how, decisions made,
+the current state, and anything that failed or is still open. Use short bullet points, at most 250 words."""
 
 SYSTEM_PROMPT = """You are a coding agent working inside the user's project folder.
 Use the tools to look at the code before you change it. All paths are relative to the project folder.
@@ -26,18 +39,22 @@ When the task is done, reply with a short summary and no tool call."""
 class Session:
     """One conversation about one folder.
 
-    ui must provide approve(request) -> bool, show(event), thinking(label), idle(),
-    delta(kind, text) and stream_end() -> bool (True if the reply is already on screen).
+    ui must provide approve(request) -> bool or "always", review_plan(steps) -> True, False or
+    the changes wanted, show(event), thinking(label), idle(), delta(kind, text) and
+    stream_end() -> bool (True if the reply is already on screen).
     Ctrl+C (KeyboardInterrupt) anywhere inside a turn stops that turn.
     """
 
-    def __init__(self, root, client, ui, store=None):
+    def __init__(self, root, client, ui, store=None, settings=None):
         self.ws = tools.Workspace(root)
         self.client = client
         self.ui = ui
         self.store = store
+        self.settings = settings or ProjectSettings()
+        self.budget = HISTORY_BUDGET
         self.auto_accept = False
         self.think = "on"  # "on" shows the reasoning, "hidden" only counts it, "off" disables it
+        self.plan_mode = False  # plan every request
         self.reset()
 
     def reset(self):
@@ -113,18 +130,50 @@ class Session:
         self.ui.show({"kind": kind, **data})
 
     def send(self, prompt):
+        def work(edits):
+            self._say(self.attach_mentions(prompt))
+            return self._loop(edits)
+
+        self._turn(prompt, work)
+
+    def plan(self, request):
+        """Agree on numbered steps with the user, then carry them out one at a time."""
+        def work(edits):
+            steps = self._make_plan(request)
+            if not steps:
+                return False
+            numbered = "\n".join(f"{n}. {step}" for n, step in enumerate(steps, 1))
+            for number, step in enumerate(steps, 1):
+                self.emit("plan", steps=steps, current=number - 1)
+                self.blocked = 0
+                self._say(f"The request: {request}\n\nThe approved plan:\n{numbered}\n\n"
+                          f"Do step {number} only: {step}\n"
+                          "Use the tools, then say in a sentence or two what you did.")
+                if not self._loop(edits):
+                    self.emit("info", text=f"The plan stopped at step {number}.")
+                    return False
+            self.emit("plan", steps=steps, current=len(steps))
+            return True
+
+        self._turn(request, work)
+
+    def _turn(self, prompt, work):
+        """Run one request from the user. All its edits are undone together."""
         edits = {}
         self.messages[0] = {"role": "system", "content": self.system_prompt()}
-        self.messages.append({"role": "user", "content": self.attach_mentions(prompt)})
-        self.prompts.append(prompt)
         # calls the user rejected, and commands that failed, during this turn
         self.rejected, self.failed, self.blocked = set(), set(), 0
         try:
-            self._loop(edits)
+            if self._size() > COMPACT_AT * self.budget:
+                self.compact()
+            self.prompts.append(prompt)
+            if work(edits) and edits:
+                self._verify(edits)
         except KeyboardInterrupt:
             self._close_open_calls()
             self.emit("info", text="Stopped.")
         except LLMError as e:
+            self._close_open_calls()
             self.emit("error", text=str(e))
         except Exception as e:  # keep the session usable whatever happens
             self._close_open_calls()
@@ -133,33 +182,153 @@ class Session:
             self.ui.idle()
             self.save()
 
+    def _say(self, content):
+        self.messages.append({"role": "user", "content": content})
+
+    def _ask_model(self, specs, label="thinking"):
+        """One model reply, added to the history. Returns (text, calls)."""
+        self._trim()
+        self.ui.thinking(label)
+        text, calls = self.client.chat(self.messages, specs, on_delta=self.ui.delta,
+                                       think=self.think != "off")
+        on_screen = self.ui.stream_end()
+        reply = {"role": "assistant", "content": text}
+        if calls:
+            reply["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
+                "name": c["name"], "arguments": c["arguments"]}} for c in calls]
+        self.messages.append(reply)
+        if text and not on_screen:
+            self.emit("assistant", text=text)
+        return text, calls
+
+    def _answer(self, call, result):
+        self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
+        self.save()
+
     def _loop(self, edits):
+        """Let the model work until it replies without a tool call. False if it never got there."""
         for _ in range(MAX_STEPS):
-            self._trim()
-            self.ui.thinking()
-            text, calls = self.client.chat(self.messages, tools.SPECS, on_delta=self.ui.delta,
-                                           think=self.think != "off")
-            on_screen = self.ui.stream_end()
-            reply = {"role": "assistant", "content": text}
-            if calls:
-                reply["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
-                    "name": c["name"], "arguments": c["arguments"]}} for c in calls]
-            self.messages.append(reply)
-            if text and not on_screen:
-                self.emit("assistant", text=text)
+            text, calls = self._ask_model(tools.SPECS)
             if not calls:
                 if not text:
                     self.emit("error", text="The model returned an empty reply.")
-                return
+                return bool(text)
             for call in calls:
-                result = self._run(call, edits)
-                self.messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-                self.save()
+                self._answer(call, self._run(call, edits))
             if self.blocked >= MAX_BLOCKED:
                 self.emit("error", text="The agent keeps repeating itself, so this turn was stopped. "
                                         "Try rephrasing or giving a hint.")
-                return
+                return False
         self.emit("error", text=f"Stopped after {MAX_STEPS} steps. Type 'continue' to keep going.")
+        return False
+
+    def _make_plan(self, request):
+        """Returns the steps the user approved, or None."""
+        self._say(self.attach_mentions(request) + PLAN_REQUEST)
+        for _ in range(MAX_STEPS):
+            text, calls = self._ask_model(tools.PLAN_SPECS, "planning")
+            steps, proposal = [], None
+            for call in calls:
+                if call["name"] == "propose_plan" and not steps:
+                    steps, proposal = plan_steps(call["arguments"]), call
+                    if not steps:
+                        self._answer(call, "Error: give the steps as a list of short texts.")
+                elif call["name"] in tools.READ_TOOLS:
+                    self._answer(call, self._run(call, {}))
+                else:
+                    self._answer(call, "Not run. Nothing may change while planning; call propose_plan.")
+            if not calls:
+                steps = numbered_lines(text)  # some models write the plan as text
+                if not steps:
+                    self.emit("error", text="The model did not give a plan.")
+                    return None
+            if not steps:
+                continue
+            verdict = self.ui.review_plan(steps)
+            if verdict is True or verdict is False:
+                note = "The user approved the plan." if verdict else "The user cancelled the plan."
+            else:
+                note = f"The user wants the plan changed: {verdict}\nCall propose_plan again."
+            if proposal:
+                self._answer(proposal, note)
+            else:
+                self._say(note)
+            if verdict is True:
+                return steps
+            if verdict is False:
+                self.emit("info", text="Plan cancelled. Nothing was changed.")
+                return None
+        self.emit("error", text="Gave up on planning.")
+        return None
+
+    def run_check(self, requested=False):
+        """Run the project's check command. Returns its result, or None if it was not run."""
+        command = self.settings.check
+        if self.auto_accept and not requested and not self.ui.approve(
+                {"type": "command", "command": command, "input": "",
+                 "note": "The check command. Asking because edits were accepted without review."}):
+            self.emit("info", text="Check skipped.")
+            return None
+        self.ui.thinking("running check")
+        try:
+            result = self.ws.run_command(command, timeout=300)
+        except (tools.ToolError, OSError) as e:
+            self.emit("error", text=f"Could not run the check: {e}")
+            return None
+        passed = result.startswith("exit code 0\n")
+        self.emit("tool", name="check", summary=command, status="ok" if passed else "error", detail=result)
+        return result
+
+    def _verify(self, edits):
+        """After edits, run the check and send failures back to the model to repair."""
+        if not self.settings.check:
+            return
+        for attempt in range(MAX_FIXES + 1):
+            result = self.run_check()
+            if result is None or result.startswith("exit code 0\n"):
+                return
+            if attempt == MAX_FIXES:
+                self.emit("error", text=f"The check still fails after {MAX_FIXES} attempts to fix it.")
+                return
+            before = {path: change[1] for path, change in edits.items()}
+            self.blocked = 0
+            self._say(f"Automatic check: `{self.settings.check}` failed after your changes:\n"
+                      f"{tools.clip(result, 3000)}\nFind the cause and fix it with the tools.")
+            if not self._loop(edits) or before == {path: change[1] for path, change in edits.items()}:
+                self.emit("info", text="No file was changed, so the check was not repeated.")
+                return
+
+    def compact(self):
+        """Replace the conversation with a summary written by the model. True if it did."""
+        history = self.messages[1:]
+        if not history:
+            self.emit("info", text="Nothing to summarise yet.")
+            return False
+        before = self._size()
+        text = transcript(history)
+        if len(text) > self.budget:  # keep the beginning, where the goal is, and the latest part
+            text = text[:self.budget // 4] + "\n[...]\n" + text[-self.budget * 3 // 4:]
+        self.ui.thinking("summarising the conversation")
+        try:
+            summary, _ = self.client.chat([{"role": "system", "content": SUMMARY_PROMPT},
+                                           {"role": "user", "content": text}], [], think=False)
+        except LLMError as e:
+            self.emit("error", text=f"Could not summarise: {e}")
+            return False
+        finally:
+            self.ui.idle()
+        if not summary:
+            self.emit("error", text="Could not summarise: the model returned nothing.")
+            return False
+        self.messages[1:] = [{"role": "user", "content": "Summary of our work so far:\n" + summary},
+                             {"role": "assistant", "content": "Understood. I will continue from there."}]
+        self.emit("info", text=f"Summarised the conversation ({before:,} to {self._size():,} characters).")
+        self.save()
+        return True
+
+    def _size(self):
+        """Characters of conversation, not counting the system prompt."""
+        return sum(len(json.dumps(m)) for m in self.messages[1:])
 
     def _blocked(self, name, summary, key):
         """Refuse a call that was already rejected, or a command that already failed unchanged."""
@@ -218,10 +387,20 @@ class Session:
                 refusal = self._blocked(name, command, key)
                 if refusal:
                     return refusal
-                if not self.ui.approve({"type": "command", "command": command, "input": typed}):
-                    self.rejected.add(key)
-                    self.emit("tool", name=name, summary=command, status="rejected", detail="")
-                    return "The user rejected this command. It was not run."
+                if self.settings.is_allowed(command, typed) and not self.auto_accept:
+                    self.emit("info", text="You always allow this command here, so it runs without asking.")
+                else:
+                    answer = self.ui.approve({"type": "command", "command": command, "input": typed,
+                                              "can_allow": not self.auto_accept})
+                    if not answer:
+                        self.rejected.add(key)
+                        self.emit("tool", name=name, summary=command, status="rejected", detail="")
+                        return "The user rejected this command. It was not run."
+                    if answer == "always":
+                        try:
+                            self.settings.allow(command, typed)
+                        except OSError as e:
+                            self.emit("error", text=f"Could not remember that command: {e}")
                 self.ui.thinking("running command")
                 result = self.ws.run_command(command, input=typed)
                 if not result.startswith("exit code 0\n"):
@@ -252,11 +431,8 @@ class Session:
 
     def _trim(self):
         """Blank out old tool traffic so a small context window does not overflow."""
-        def size():
-            return sum(len(json.dumps(m)) for m in self.messages)
-
         for message in self.messages[1:-4]:
-            if size() <= HISTORY_BUDGET:
+            if self._size() <= self.budget:
                 return
             if message["role"] == "tool":
                 message["content"] = "[old result removed to save space; call the tool again if needed]"
@@ -264,7 +440,7 @@ class Session:
                 if len(call["function"]["arguments"]) > 200:
                     call["function"]["arguments"] = "{}"
         # Still too big: drop whole old turns, always starting the history at a user message.
-        while size() > HISTORY_BUDGET:
+        while self._size() > self.budget:
             starts = [i for i, m in enumerate(self.messages) if m["role"] == "user"]
             if len(starts) < 2:
                 return
@@ -299,3 +475,37 @@ class Session:
 
     def touched(self):
         return sorted({path for turn in self.turns for path in turn})
+
+
+def plan_steps(arguments):
+    """The steps of a propose_plan call, as a list of short single lines."""
+    try:
+        steps = json.loads(arguments or "{}")["steps"]
+    except (ValueError, KeyError, TypeError):
+        return []
+    if isinstance(steps, str):
+        steps = numbered_lines(steps) or steps.splitlines()
+    if not isinstance(steps, list):
+        return []
+    texts = (str(next(iter(s.values()), "") if isinstance(s, dict) and s else s) for s in steps)
+    return [" ".join(t.split()) for t in texts if t.strip()][:MAX_PLAN_STEPS]
+
+
+def numbered_lines(text):
+    found = re.findall(r"^\s*\d+[.)]\s+(.+)$", text, flags=re.M)
+    return [line.replace("**", "").strip() for line in found][:MAX_PLAN_STEPS] if len(found) > 1 else []
+
+
+def transcript(messages):
+    """The conversation as plain text, for summarising."""
+    lines = []
+    for m in messages:
+        if m["role"] == "tool":
+            lines.append("result: " + tools.clip(m["content"], 600))
+            continue
+        if m.get("content"):
+            lines.append(f"{m['role']}: " + tools.clip(m["content"], 2000))
+        for call in m.get("tool_calls", []):
+            fn = call["function"]
+            lines.append(f"assistant used {fn['name']}: " + tools.clip(fn["arguments"], 400))
+    return "\n".join(lines)

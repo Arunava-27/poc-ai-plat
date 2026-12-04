@@ -11,9 +11,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import cli, gitops, monitor, tools, tunnel, ui
-from app.agent import Session
+from app import bench, cli, gitops, monitor, tools, tunnel, ui
+from app.agent import Session, numbered_lines, plan_steps
 from app.llm import LLMClient, LLMError, normalise
+from app.settings import ProjectSettings
 from app.store import SessionStore
 from tests import fake_model
 
@@ -91,6 +92,11 @@ class ScriptedUI:
 
     def __init__(self):
         self.answers, self.events, self.requests, self.streamed = [], [], [], []
+        self.verdicts, self.plans = [], []
+
+    def review_plan(self, steps):
+        self.plans.append(steps)
+        return self.verdicts.pop(0)
 
     def thinking(self, label="thinking"):
         pass
@@ -262,7 +268,7 @@ class StreamingTests(unittest.TestCase):
         self.assertIn("there", out.getvalue())
 
 
-class SmartAgentTests(Base):
+class Scripted(Base):
     def setUp(self):
         super().setUp()
         self.ui = ScriptedUI()
@@ -277,6 +283,8 @@ class SmartAgentTests(Base):
         return "", [{"id": os.urandom(4).hex(), "name": "run_command",
                      "arguments": json.dumps({"command": text})}]
 
+
+class SmartAgentTests(Scripted):
     def test_rejected_call_is_not_asked_again(self):
         self.script(*[self.command("echo hi")] * 6)
         self.ui.answers = [False]
@@ -318,6 +326,139 @@ class SmartAgentTests(Base):
             second.undo()
             self.assertFalse((self.root / "n.txt").exists())
             self.assertEqual(store.load(first.id)["turns"], [])
+
+
+def tool(name, **args):
+    return "", [{"id": os.urandom(4).hex(), "name": name, "arguments": json.dumps(args)}]
+
+
+class PlanTests(Scripted):
+    def test_steps_are_read_from_calls_and_text(self):
+        self.assertEqual(plan_steps('{"steps": ["a", {"step": "b"}, " "]}'), ["a", "b"])
+        self.assertEqual(plan_steps('{"steps": "1. a\\n2. b"}'), ["a", "b"])
+        self.assertEqual(plan_steps("nonsense"), [])
+        self.assertEqual(numbered_lines("Plan:\n1. **Read**\n2) Write"), ["Read", "Write"])
+
+    def test_plan_is_revised_then_carried_out_and_undone_as_one(self):
+        self.script(tool("write_file", path="early.txt", content="x"), tool("propose_plan", steps=["one"]),
+                    tool("propose_plan", steps=["make a", "make b"]),
+                    tool("write_file", path="a.txt", content="a"), ("did a", []),
+                    tool("write_file", path="b.txt", content="b"), ("did b", []))
+        self.ui.verdicts, self.ui.answers = ["Two files please", True], [True, True]
+        self.session.plan("make files")
+        self.assertEqual(self.ui.plans, [["one"], ["make a", "make b"]])
+        self.assertFalse((self.root / "early.txt").exists())  # nothing may change while planning
+        self.assertEqual(self.session.touched(), ["a.txt", "b.txt"])
+        self.assertEqual([e["current"] for e in self.ui.events if e["kind"] == "plan"], [0, 1, 2])
+        self.session.undo()
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), [".git"])
+
+    def test_cancelled_plan_changes_nothing(self):
+        self.script(tool("propose_plan", steps=["a", "b"]))
+        self.ui.verdicts = [False]
+        self.session.plan("go")
+        self.assertEqual(self.ui.requests, [])
+        answered = [m for m in self.session.messages if m["role"] == "tool"]
+        self.assertIn("cancelled", answered[-1]["content"])
+
+
+class CheckTests(Scripted):
+    def setUp(self):
+        super().setUp()
+        code = "import sys; sys.exit(open('v.txt').read() != 'good')"
+        self.session.settings.check = f'"{sys.executable}" -c "{code}"'
+
+    def checks(self):
+        return [e["status"] for e in self.ui.events if e.get("name") == "check"]
+
+    def test_failure_goes_back_to_the_model(self):
+        self.script(tool("write_file", path="v.txt", content="bad"), ("done", []),
+                    tool("write_file", path="v.txt", content="good"), ("fixed", []))
+        self.ui.answers = [True, True]
+        self.session.send("write it")
+        self.assertEqual(self.checks(), ["error", "ok"])
+
+    def test_gives_up_if_nothing_changes(self):
+        self.script(tool("write_file", path="v.txt", content="bad"))
+        self.ui.answers = [True]
+        self.session.send("write it")
+        self.assertEqual(self.checks(), ["error"])
+
+    def test_asks_when_edits_were_not_reviewed(self):
+        self.session.auto_accept = True
+        self.script(tool("write_file", path="v.txt", content="good"))
+        self.ui.answers = [False]
+        self.session.send("write it")
+        self.assertEqual((len(self.ui.requests), self.checks()), (1, []))
+
+
+class AllowTests(Scripted):
+    def test_allowed_command_is_remembered_exactly(self):
+        with tempfile.TemporaryDirectory() as home:
+            self.session.settings = ProjectSettings(home, self.root)
+            self.script(tool("run_command", command="echo hi"))
+            self.ui.answers = ["always"]
+            self.session.send("go")
+            self.session.settings = ProjectSettings(home, self.root)  # as after a restart
+            self.script(tool("run_command", command="echo hi"))
+            self.session.send("again")
+            self.assertEqual(len(self.ui.requests), 1)
+            self.script(tool("run_command", command="echo hi there"))
+            self.ui.answers = [False]
+            self.session.send("other")
+            self.assertEqual(len(self.ui.requests), 2)
+            self.session.auto_accept = True  # unreviewed edits could change what the command does
+            self.script(tool("run_command", command="echo hi"))
+            self.ui.answers = [False]
+            self.session.send("auto")
+            self.assertEqual(len(self.ui.requests), 3)
+
+
+class CompactTests(Scripted):
+    def test_old_turns_become_a_summary(self):
+        self.script(("long " * 200, []), ("- user wants things", []), ("ok", []))
+        self.session.send("first")
+        self.session.budget = 500
+        self.session.send("second")
+        contents = [m["content"] for m in self.session.messages]
+        self.assertIn("user wants things", contents[1])
+        self.assertEqual(contents[-2:], ["second", "ok"])
+        self.assertEqual(self.session.prompts, ["first", "second"])
+
+
+class GitBranchTests(Base):
+    def test_switch_and_merge_with_conflict_undone(self):
+        def save(text):
+            (self.root / "f").write_text(text)
+            gitops.commit(self.root, text, ["f"])
+
+        save("base")
+        main = gitops.current_branch(self.root)
+        self.assertTrue(gitops.switch(self.root, "work"))
+        save("work")
+        self.assertFalse(gitops.switch(self.root, main))
+        gitops.merge(self.root, "work")
+        self.assertEqual((self.root / "f").read_text(), "work")
+        gitops.switch(self.root, "other")
+        save("other")
+        gitops.switch(self.root, main)
+        save("main")
+        with self.assertRaises(gitops.GitError):
+            gitops.merge(self.root, "other")
+        self.assertEqual(gitops.changes(self.root), [])
+        for bad in ("-f", "a..b"):
+            with self.assertRaises(gitops.GitError):
+                gitops.switch(self.root, bad)
+
+
+class BenchTests(unittest.TestCase):
+    def test_tasks_are_judged(self):
+        client = LLMClient("http://127.0.0.1:9/v1", "fake")
+        replies = [tool("write_file", path="calc.py",
+                        content="def average(n):\n    return sum(n) / len(n) if n else 0\n")]
+        client.chat = lambda *a, **k: replies.pop(0) if replies else ("done", [])
+        self.assertTrue(bench.run_task(client, bench.TASKS[0], "on")["passed"])
+        self.assertFalse(bench.run_task(client, bench.TASKS[0], "on")["passed"])
 
 
 class FakeOllama(BaseHTTPRequestHandler):
