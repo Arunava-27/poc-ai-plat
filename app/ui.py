@@ -355,9 +355,10 @@ class TerminalUI:
 
     def _tool(self, event):
         label = LABELS.get(event["name"], event["name"])
-        color = {"ok": "green", "rejected": "yellow", "blocked": "yellow", "error": "red"}[event["status"]]
+        color = {"ok": "green", "rejected": "yellow", "blocked": "yellow", "error": "red",
+                 "denied": "red"}[event["status"]]
         note = {"ok": "", "rejected": " (rejected)", "blocked": " (repeat blocked)",
-                "error": " failed"}[event["status"]]
+                "error": " failed", "denied": " (denied)"}[event["status"]]
         summary = clean(event["summary"]).replace("\n", " ")
         if len(summary) > width() - 24:
             summary = summary[:width() - 27] + "..."

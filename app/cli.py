@@ -70,7 +70,8 @@ def require_repo(root):
 
 def draft_message(session, found):
     """Ask the model for a commit message describing these changes."""
-    diffs = "".join(gitops.diff(session.ws.root, c["path"], c["status"]) for c in found)
+    diffs = "".join(gitops.diff(session.ws.root, c["path"], c["status"]) for c in found
+                    if not session.permissions.denies_path("read", c["path"]))
     session.ui.thinking("writing a commit message")
     try:
         text, _ = session.client.chat([
@@ -214,6 +215,8 @@ def config_command(session, rest):
             print(f"  {config.path}" + ("" if config.path.exists() else "  (not created: /config init)"))
             for name, (meaning, example) in project.KEYS.items():
                 shown = json.dumps(config.values[name]) if name in config.values else "-"
+                if name == "deny" and name in config.values:
+                    shown = f"{sum(map(len, config.values[name].values()))} rules"
                 print(f"  {name:<12} {clean(shown):<24} " + paint(meaning, "dim"))
         else:
             print("Use /config, /config init, /config set <name> <value> or /config unset <name>.")
@@ -225,23 +228,55 @@ def config_command(session, rest):
         print(paint("  " + clean(problem), "yellow"))
 
 
-def allowed_command(session, rest):
-    settings = session.settings
-    action, _, number = rest.partition(" ")
-    if action == "clear":
-        settings.allowed = []
-        settings.save()
-    elif action == "remove" and number.isdigit() and 1 <= int(number) <= len(settings.allowed):
-        del settings.allowed[int(number) - 1]
-        settings.save()
-    elif rest:
-        print("Use /allowed, /allowed remove <n> or /allowed clear.")
-        return
-    if not settings.allowed:
-        print("No command runs without asking in this project.")
-    for number, (command_text, typed) in enumerate(settings.allowed, 1):
-        extra = f"   (typed: {typed!r})" if typed else ""
-        print(f"  {number:>2}  {clean(command_text)}{clean(extra)}")
+PERMISSION_HELP = """  /permissions allow run <pattern>    e.g. allow run javac *
+  /permissions allow edit <pattern>   edits there are applied unasked, e.g. allow edit src/
+  /permissions allow web <site>       e.g. allow web docs.python.org
+  /permissions deny run|edit|read|web <pattern>     never, e.g. deny read .env
+  /permissions share run|edit|read|web <pattern>    a deny rule saved in the project file
+  /permissions remove <n>  |  clear"""
+
+
+def permissions_command(session, rest):
+    rules = session.permissions
+    session.reload_project()
+    action, _, argument = rest.partition(" ")
+    kind, _, pattern = argument.strip().partition(" ")
+    try:
+        if action in ("allow", "deny") and pattern:
+            stored = rules.add(action, kind, pattern)
+            print(paint(f"Added: {action} {kind} {stored}", "green"))
+            if action == "allow" and kind == "run" and "*" in stored:
+                print(paint("Anything matching runs unasked. With interpreters such as python or bash that "
+                            "means any code.", "yellow"))
+        elif action == "share" and pattern:
+            print(paint(f"Added to {project.NAME}: deny {kind} {rules.share(kind, pattern)}", "green"))
+        elif action == "remove" and argument.strip().isdigit():
+            effect, kind, pattern, _ = rules.remove(int(argument))
+            print(f"Removed: {effect} {kind} {clean(pattern)}")
+        elif action == "clear":
+            rules.clear()
+            print("Removed your own rules. Rules shared in the project file stay.")
+        elif rest:
+            print(PERMISSION_HELP)
+        else:
+            show_permissions(session)
+    except ValueError as e:
+        print(paint(str(e), "red"))
+    session.reload_project()
+
+
+def show_permissions(session):
+    entries = session.permissions.entries()
+    for number, (effect, kind, pattern, where) in enumerate(entries, 1):
+        note = {"exact": "this exact command", "yours": "yours", "shared": project.NAME}[where]
+        print(f"  {number:>2}  " + paint(f"{effect:<6}", "green" if effect == "allow" else "red")
+              + f"{kind:<5} {clean(pattern):<34} " + paint(note, "dim"))
+    if not entries:
+        print("No rules yet: the agent asks before every edit, command and web address.")
+    if session.auto_accept or session.web_read:
+        why = "auto-accept is on" if session.auto_accept else "a web page was read"
+        print(paint(f"  Allowed commands ask anyway while {why}.", "yellow"))
+    print(paint(PERMISSION_HELP, "dim"))
 
 
 def model_command(session, choice):
@@ -358,8 +393,8 @@ def command(session, line):
             print("Say what to plan, for example: /plan add input validation")
     elif name == "/check":
         check_command(session, rest)
-    elif name == "/allowed":
-        allowed_command(session, rest)
+    elif name in ("/permissions", "/allowed"):
+        permissions_command(session, rest)
     elif name == "/config":
         config_command(session, rest)
     elif name == "/model":

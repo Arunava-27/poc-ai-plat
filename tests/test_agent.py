@@ -18,6 +18,7 @@ from unittest import mock
 
 from app import bench, cli, complete, editor, gitops, keys, monitor, project, tools, tunnel, ui, usage, web
 from app.agent import Session, numbered_lines, plan_steps
+from app.permissions import Permissions
 from app.llm import LLMClient, LLMError, normalise
 from app.settings import ProjectSettings
 from app.store import SessionStore
@@ -847,6 +848,78 @@ class ProjectConfigTests(Scripted):
         self.assertNotIn("web", saved)
         self.assertEqual((self.session.autocompact, self.session.settings.trusted), (50, "echo hi"))
         self.assertIn("Not saved", out.getvalue())
+
+
+class PermissionTests(Scripted):
+    def add(self, effect, kind, pattern):
+        self.session.permissions.add(effect, kind, pattern)
+
+    def test_allow_patterns_cannot_be_chained(self):
+        self.add("allow", "run", "javac *")
+        allows = self.session.permissions.allows_command
+        self.assertTrue(allows("javac Main.java", ""))
+        for command in ("javac a; rm -rf x", "javac a && b", "javac a | b", "javac $(b)", "javac a > f",
+                        "javac a\nb", "javac %X%", "rm javac x"):
+            self.assertFalse(allows(command, ""), command)
+        self.assertFalse(allows("javac Main.java", "typed"))
+        for kind, bad in (("run", "*"), ("run", "* -rf"), ("run", "a; *"), ("edit", "**"), ("web", "a b"),
+                          ("read", "x")):
+            with self.assertRaises(ValueError, msg=bad):
+                Permissions.check("allow", kind, bad)
+
+    def test_deny_wins_without_asking(self):
+        self.add("allow", "run", "git *")
+        self.add("deny", "run", "git push")
+        self.assertTrue(self.session.permissions.denies_command("ls && git  push origin main"))
+        self.assertIsNone(self.session.permissions.denies_command("git pushd"))
+        self.script(tool("run_command", command="git push"))
+        self.session.send("go")
+        self.assertEqual(self.ui.requests, [])
+        self.assertIn("denied", [e.get("status") for e in self.ui.events])
+
+    def test_denied_files_are_not_read_or_edited(self):
+        (self.root / ".env").write_text("TOKEN=abc")
+        self.add("deny", "read", ".env*")
+        with self.assertRaisesRegex(tools.ToolError, "denies read"):
+            self.session.ws.read_file(".env")
+        with self.assertRaises(tools.ToolError):
+            self.session.ws.plan_edit("write_file", {"path": ".ENV.local", "content": "x"})
+        self.assertEqual(self.session.ws.search("TOKEN"), "No matches.")
+        self.assertNotIn("abc", self.session.attach_mentions("see @.env"))
+
+    def test_allowed_edit_is_unasked_but_commands_then_ask(self):
+        self.add("allow", "edit", "src/")
+        self.add("allow", "run", "echo *")
+        self.script(tool("write_file", path="src/a.txt", content="a"), tool("run_command", command="echo hi"),
+                    tool("write_file", path="other.txt", content="b"))
+        self.ui.answers = [False, False]
+        self.session.send("go")
+        self.assertTrue((self.root / "src" / "a.txt").exists())
+        self.assertEqual([r["type"] for r in self.ui.requests], ["command", "edit"])
+        self.script(tool("run_command", command="echo hi"))  # a new request, nothing unreviewed
+        self.session.send("again")
+        self.assertEqual(len(self.ui.requests), 2)
+
+    def test_shared_file_can_only_deny(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.permissions_command(self.session, "share edit docs/")
+            cli.permissions_command(self.session, "allow web *.python.org")
+            cli.permissions_command(self.session, "")
+        self.assertIn("docs/", out.getvalue())
+        saved = json.loads((self.root / project.NAME).read_text())
+        self.assertEqual(saved, {"deny": {"edit": ["docs/"]}})
+        rules = self.session.permissions
+        self.assertTrue(rules.allows_url("https://docs.python.org/3/"))
+        self.assertFalse(rules.allows_url("https://docs.python.org/3/?q=secret"))
+        self.assertFalse(rules.allows_url("https://python.org.evil.com/"))
+        rules.remove(len(rules.entries()))
+        self.session.reload_project()
+        self.assertEqual(self.session.project.values, {})
+
+    def test_agent_settings_folder_is_off_limits(self):
+        with mock.patch.object(tools, "private_folder", lambda: self.root / "private"):
+            with self.assertRaises(tools.ToolError):
+                self.session.ws.resolve("private/projects/x.json")
 
 
 class PageTextTests(unittest.TestCase):

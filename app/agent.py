@@ -5,6 +5,7 @@ import re
 
 from . import project, tools, web
 from .llm import LLMError
+from .permissions import Permissions
 from .settings import ProjectSettings
 
 MAX_STEPS = 25
@@ -59,6 +60,8 @@ class Session:
         self.store = store
         self.settings = settings or ProjectSettings()
         self.project = project.ProjectConfig(self.ws.root)
+        self.ws.denies = lambda kind, path: self.permissions.denies_path(kind, path)
+        self.unreviewed = False  # an edit was applied during this turn without the user seeing it first
         self.budget = HISTORY_BUDGET
         self.context = CONTEXT
         self.autocompact = AUTOCOMPACT  # 0 turns it off
@@ -77,6 +80,10 @@ class Session:
         self.messages = [{"role": "system", "content": self.system_prompt()}]
         self.turns = []  # one {path: [before, after]} dict per turn that edited files
         self.prompts = []  # what the user typed, for listing and resuming
+
+    @property
+    def permissions(self):
+        return Permissions(self.settings, self.project)
 
     def reload_project(self):
         """Read the project's settings file again, so that edits to it take effect."""
@@ -226,6 +233,7 @@ class Session:
         # calls the user rejected, and commands that failed, during this turn
         self.rejected, self.failed, self.blocked = set(), set(), 0
         self.compacted = False
+        self.unreviewed = False
         self.reload_project()
         try:
             if self.should_compact():
@@ -336,11 +344,15 @@ class Session:
     def run_check(self, requested=False):
         """Run the project's check command. Returns its result, or None if it was not run."""
         command, source = self.check()
+        rule = self.permissions.denies_command(command)
+        if rule:
+            self.emit("error", text=f"The check was not run: a permission rule denies it ({rule}).")
+            return None
         untrusted = source == project.NAME and command != self.settings.trusted
         note = ""
         if untrusted:  # asked even when requested: the file may have changed under the user
             note = f"The check command from {project.NAME}. Yes also trusts it for this project."
-        elif self.auto_accept and not requested:
+        elif (self.auto_accept or self.unreviewed) and not requested:
             note = "The check command. Asking because edits were accepted without review."
         if note:
             if not self.ui.approve({"type": "command", "command": command, "input": "", "note": note}):
@@ -461,7 +473,9 @@ class Session:
                     return refusal
                 # auto_accept is checked first so that the diff is still shown when it is on
                 own = full.name.split(":")[0].rstrip(". ").lower() == project.NAME
-                if self.auto_accept and not self.web_read and not own:
+                unasked = (self.auto_accept or self.permissions.allows_edit(path)) and not (self.web_read or own)
+                if unasked:
+                    self.unreviewed = True
                     self.emit("diff", path=path, diff=diff)
                 elif not self.ui.approve({"type": "edit", "path": path, "diff": diff, "web": self.web_read,
                                           "settings": own}):
@@ -482,9 +496,14 @@ class Session:
                 refusal = self._blocked(name, command, key)
                 if refusal:
                     return refusal
-                trusting = not (self.auto_accept or self.web_read)
-                if trusting and self.settings.is_allowed(command, typed):
-                    self.emit("info", text="You always allow this command here, so it runs without asking.")
+                rule = self.permissions.denies_command(command)
+                if rule:
+                    self.rejected.add(key)
+                    self.emit("tool", name=name, summary=command, status="denied", detail=f"rule: {rule}")
+                    return f"Not run: a permission rule denies it ({rule}). Do not try to get around it."
+                trusting = not (self.auto_accept or self.web_read or self.unreviewed)
+                if trusting and self.permissions.allows_command(command, typed):
+                    self.emit("info", text="Allowed by your permissions, so it runs without asking.")
                 else:
                     answer = self.ui.approve({"type": "command", "command": command, "input": typed,
                                               "can_allow": trusting, "web": self.web_read})
@@ -533,7 +552,12 @@ class Session:
             refusal = self._blocked("fetch_page", url, key)
             if refusal:
                 return refusal
-            if not self.ui.approve({"type": "fetch", "url": url}):
+            rule = self.permissions.denies_url(url)
+            if rule:
+                self.rejected.add(key)
+                self.emit("tool", name="fetch_page", summary=url, status="denied", detail=f"rule: {rule}")
+                return f"Not fetched: a permission rule denies that site ({rule})."
+            if not (self.permissions.allows_url(url) or self.ui.approve({"type": "fetch", "url": url})):
                 self.rejected.add(key)
                 self.emit("tool", name="fetch_page", summary=url, status="rejected", detail="")
                 return "The user rejected fetching this address."
@@ -551,7 +575,13 @@ class Session:
 
     def _download(self, url):
         self.ui.thinking("fetching")
-        text = web.fetch(url, lambda new: self.ui.approve({"type": "fetch", "url": new, "redirect": True}))
+        def follow(new):
+            if self.permissions.denies_url(new):
+                return False
+            return self.permissions.allows_url(new) or self.ui.approve(
+                {"type": "fetch", "url": new, "redirect": True})
+
+        text = web.fetch(url, follow)
         self.web_read = True
         self.pages[url] = text
         self.emit("tool", name="fetch_page", summary=url, status="ok", detail=f"{len(text):,} characters")
@@ -560,6 +590,8 @@ class Session:
         """Put a page the user asked for into the conversation."""
         try:
             url = web.tidy_url(address)
+            if self.permissions.denies_url(url):
+                raise web.FetchError("A permission rule denies that site (/permissions).")
             self._download(url)
         except web.FetchError as e:
             self.emit("error", text=str(e))

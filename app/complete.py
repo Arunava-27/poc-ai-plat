@@ -13,7 +13,7 @@ COMMANDS = [
     ("/plan", "<request>|on|off", "agree on numbered steps first, then do them one by one", False),
     ("/mode", "ask|auto|plan", "how edits happen (or press Shift+Tab)", True),
     ("/check", "<command>|now|off", "run this after the agent's edits; failures go back to it", True),
-    ("/allowed", "[remove <n>|clear]", "commands that run here without asking", True),
+    ("/permissions", "[allow|deny|share|remove|clear]", "what runs unasked here, and what never runs", True),
     ("/model", "[name]", "list the models on the server, or switch", True),
     ("/fetch", "<url>", "read a web page into the conversation", False),
     ("/config", "[init|set|unset]", "this project's settings file, .poc-agent.json", True),
@@ -42,7 +42,7 @@ COMMANDS = [
 
 CHOICES = {"/plan": ["on", "off"], "/mode": ["ask", "auto", "plan"], "/auto": ["on", "off"],
            "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"], "/check": ["now", "off"],
-           "/allowed": ["clear"], "/config": ["init", "set", "unset"]}
+           "/permissions": ["allow", "deny", "share", "remove", "clear"], "/config": ["init", "set", "unset"]}
 
 MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]*)|([^\s"]*))$')
 

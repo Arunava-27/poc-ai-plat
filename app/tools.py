@@ -43,6 +43,11 @@ def bash_override():
     return path if path and os.path.isfile(path) else None
 
 
+def private_folder():
+    """Where the agent keeps its own settings, permissions and saved conversations."""
+    return (Path.home() / ".poc-agent").resolve()
+
+
 def is_git_dir(part):
     # Windows also reaches .git as ".git.", ".git ", ".git::$INDEX_ALLOCATION" or "git~1"
     return part.split(":")[0].rstrip(". ").lower() in (".git", "git~1")
@@ -88,6 +93,7 @@ class Workspace:
     def __init__(self, root):
         self.root = Path(root).resolve()
         self.skip = SKIP_DIRS
+        self.denies = lambda kind, path: None  # the rule forbidding "read" or "edit" of a path
 
     def resolve(self, path):
         full = (self.root / (path or ".")).resolve()
@@ -95,12 +101,21 @@ class Workspace:
             raise ToolError(f"Path is outside the project folder: {path}")
         if any(is_git_dir(part) for part in full.relative_to(self.root).parts):
             raise ToolError("The .git directory is off limits.")
+        private = private_folder()
+        if full == private or private in full.parents:
+            raise ToolError("The agent's own settings folder is off limits.")
         return full
 
     def rel(self, full):
         return full.relative_to(self.root).as_posix()  # forward slashes, as git prints them
 
+    def permit(self, kind, full):
+        rule = self.denies(kind, self.rel(full))
+        if rule:
+            raise ToolError(f"Not allowed: a rule denies {kind} of {self.rel(full)} ({rule}).")
+
     def read_text(self, full):
+        self.permit("read", full)
         if not full.is_file():
             raise ToolError(f"No such file: {self.rel(full)}")
         if full.stat().st_size > MAX_FILE:
@@ -166,6 +181,7 @@ class Workspace:
         full = self.resolve(args["path"])
         if full.is_dir():
             raise ToolError("Path is a directory.")
+        self.permit("edit", full)
         before = self.read_text(full) if full.exists() else None
         # The model writes "\n"; keep Windows line endings in files that already use them.
         crlf = before is not None and "\r\n" in before

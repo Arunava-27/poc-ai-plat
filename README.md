@@ -161,7 +161,7 @@ kept in `~/.poc-agent/history.json`. If the box misbehaves in a terminal, start 
 | --- | --- |
 | `/plan <request>`, `/plan on\|off` | Agree on numbered steps first (see below) |
 | `/check <command>`, `/check now\|off` | Command to run after the agent's edits |
-| `/allowed`, `/allowed remove <n>\|clear` | Commands that run in this project without asking |
+| `/permissions ...` | What runs unasked in this project, and what never runs (see below) |
 | `/model [n\|name]` | List the models on the server, or switch |
 | `/fetch <url>` | Read a web page into the conversation (see below) |
 | `/config`, `/config init`, `/config set\|unset <name>` | This project's settings file (see below) |
@@ -241,6 +241,37 @@ Because the file may come with a cloned project, it is not trusted: it **cannot 
 turn on auto-accept**, its check command runs only after you approve that exact command (again if
 it changes), and the agent's edits to the file always ask. Project instructions for the model go
 in `AGENTS.md`, and your private choices stay in `~/.poc-agent/`.
+
+### Permissions
+
+By default the agent asks before every edit, command and web address. `/permissions` lists the
+rules of the current project and changes them:
+
+```
+/permissions allow run javac *
+```
+
+```
+/permissions deny read .env*
+```
+
+| Rule | Effect |
+| --- | --- |
+| `allow run <pattern>` | Matching commands run unasked (also what answering `a` adds, for that exact command) |
+| `allow edit <pattern>` | Edits to matching files are applied unasked; the diff is still shown |
+| `allow web <site>` | That site's pages are fetched unasked, unless the address has a `?query` |
+| `deny run\|edit\|read\|web <pattern>` | Never done, and not asked |
+| `share run\|edit\|read\|web <pattern>` | A deny rule saved in `.poc-agent.json` |
+| `remove <n>`, `clear` | Delete rules |
+
+- **Deny wins.** Allow rules are only yours (`~/.poc-agent/projects/`); a project file can only deny.
+- Patterns use `*`, which also crosses folders. `src/` means everything below it. A name without `/`
+  matches in any folder.
+- A command pattern never covers commands containing `; & | < > $ ( ) %` and the like, or keyboard input.
+- Allowed commands still ask while auto-accept is on, after a web page was read, and after an edit
+  was applied unasked in the same request, because the code they run has not been reviewed.
+- **These rules are not a sandbox.** They guard the agent's tools. A command you approve can read
+  or change anything you can, and a clever command can get around a `deny run` rule.
 
 ### Web pages
 

@@ -17,7 +17,9 @@ KEYS = {
     "autocompact": ("summarise at this percentage of memory (30-90), or 0 for never", "70"),
     "web": ("may the agent ask to read web pages: true or false", "false"),
     "skip": ("extra folder names to leave out of listings and search", "target out"),
+    "deny": ("what the agent may never do here (/permissions share)", ""),
 }
+DENY_KINDS = ("run", "edit", "read", "web")
 
 
 def problem_with(key, value):
@@ -38,6 +40,11 @@ def problem_with(key, value):
         good = isinstance(value, list) and all(
             isinstance(v, str) and v and "/" not in v and "\\" not in v for v in value)
         return None if good else "must be a list of folder names"
+    if key == "deny":
+        good = isinstance(value, dict) and all(
+            kind in DENY_KINDS and isinstance(rules, list) and all(isinstance(r, str) and r.strip() for r in rules)
+            for kind, rules in value.items())
+        return None if good else "must list rules under run, edit, read or web"
     return "is not a known setting"
 
 
