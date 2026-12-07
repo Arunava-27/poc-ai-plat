@@ -73,14 +73,15 @@ class Dock:
         height = self.reserve(len(lines))
         lines = lines[:height]
         top = self.rows - height + 1
-        out = "" if self.parked else SAVE
+        # one small write per row: Windows Terminal dropped the end of a single large write
+        if not self.parked:
+            self._emit(SAVE)
         for number, line in enumerate(lines):
-            out += f"\033[{top + number};1H\033[2K{line}"
+            self._emit(f"\033[{top + number};1H\033[2K{line}")
         if cursor:
-            out += f"\033[{top + cursor[0]};{cursor[1] + 1}H"
+            self._emit(f"\033[{top + cursor[0]};{cursor[1] + 1}H")
         elif not self.parked:
-            out += RESTORE
-        self._emit(out)
+            self._emit(RESTORE)
 
     def release(self):
         """Give the rows back, with the cursor where output continues."""
