@@ -1,6 +1,6 @@
 """Terminal interface. Runs on the machine that holds your projects.
 
-    poc-agent [folder] --model-url http://127.0.0.1:11434/v1 --model qwen3.5:9b
+    poc-agent [folder] --model-url http://127.0.0.1:11434/v1 --model qwen3.5:4b
 """
 import argparse
 import json
@@ -61,7 +61,7 @@ TASKS_PATH = Path.home() / ".poc-agent" / "tasks"
 CONFIG_PATH = Path.home() / ".poc-agent" / "config.json"
 HISTORY_PATH = Path.home() / ".poc-agent" / "history.json"
 HISTORY_KEPT = 200
-DEFAULT_MODEL = "qwen3.5:9b"
+DEFAULT_MODEL = "qwen3.5:4b"
 
 
 def require_repo(root):
@@ -285,7 +285,7 @@ def limits_command(session, rest):
     elif name in lifecycle.DEFAULTS and (text == "off" or text.isdecimal()):
         session.own_limits = {**session.own_limits, name: 0 if text == "off" else int(text)}
     elif rest:
-        print("Use /limits, /limits requests|minutes|tokens <number>|off, or /limits reset.")
+        print("Use /limits, /limits requests|minutes|tokens|reply <number>|off, or /limits reset.")
         return
     if rest:
         write_json(CONFIG_PATH, {**read_json(CONFIG_PATH), "limits": session.own_limits})

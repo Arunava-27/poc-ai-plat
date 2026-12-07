@@ -440,6 +440,15 @@ class LifecycleTests(Scripted):
         self.now = 0.0
         return lifecycle.Lifecycle(limits, clock=lambda: self.now)
 
+    def test_one_reply_may_not_run_past_its_limit(self):
+        life = self.clocked({"reply": 60})
+        self.now = 59
+        life.check_reply(0)
+        self.now = 60
+        with self.assertRaises(lifecycle.OutOfBudget):
+            life.check_reply(0)
+        self.assertIsNone(self.clocked({"reply": 0}).check_reply(-10**9))
+
     def test_only_listed_changes_of_state_are_possible(self):
         life = self.clocked({})
         with self.assertRaisesRegex(RuntimeError, "from 'starting' to 'using tools'"):
@@ -564,7 +573,7 @@ class LifecycleTests(Scripted):
                 cli.limits_command(self.session, "minutes 5")
                 cli.limits_command(self.session, "tokens off")
                 cli.limits_command(self.session, "hours 5")
-            self.assertEqual(self.session.limits(), {"requests": 80, "minutes": 5, "tokens": 0})
+            self.assertEqual(self.session.limits(), {"requests": 80, "minutes": 5, "tokens": 0, "reply": 180})
             self.assertIn("no limit", out.getvalue())
             with contextlib.redirect_stdout(io.StringIO()):
                 cli.limits_command(self.session, "reset")

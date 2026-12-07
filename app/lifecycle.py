@@ -33,9 +33,9 @@ NEXT = {
 }
 
 # per task; 0 means no limit
-DEFAULTS = {"requests": 80, "minutes": 30, "tokens": 60_000}
+DEFAULTS = {"requests": 80, "minutes": 30, "tokens": 60_000, "reply": 180}
 MEANINGS = {"requests": "replies asked of the model", "minutes": "time working, not counting your answers",
-            "tokens": "tokens written by the model"}
+            "tokens": "tokens written by the model", "reply": "seconds one reply may take"}
 
 
 class OutOfBudget(Exception):
@@ -98,6 +98,12 @@ class Lifecycle:
         minutes = self.limits.get("minutes", 0)
         if minutes and self.working() >= minutes * 60:
             raise OutOfBudget(f"this task has worked for its limit of {minutes} minute(s)")
+
+    def check_reply(self, started):
+        """Raise if one reply has been arriving for longer than its limit."""
+        seconds = self.limits.get("reply", 0)
+        if seconds and self.clock() - started >= seconds:
+            raise OutOfBudget(f"one reply from the model went on for its limit of {seconds} second(s)")
 
     def check(self):
         """Raise if another request to the model would go beyond a limit."""

@@ -263,7 +263,7 @@ def main(argv=None):
     p.add_argument("--status", action="store_true", help="check the model server once and quit")
     p.add_argument("--port", type=int, default=11434, help="port on this machine")
     p.add_argument("--remote-port", type=int, default=11434, help="Ollama port on the model machine")
-    p.add_argument("--model", default=os.environ.get("MODEL_NAME", "qwen3.5:9b"))
+    p.add_argument("--model", default=os.environ.get("MODEL_NAME", "qwen3.5:4b"))
     args = p.parse_args(argv)
     sys.stdout.reconfigure(errors="replace")
     if os.name == "nt":

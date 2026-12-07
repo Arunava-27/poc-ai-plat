@@ -5,7 +5,7 @@ approve commands, and track the result with git. The model runs on a separate ma
 
 ```
  App machine (Windows or Linux)                  Model machine (Linux, RTX 3050 8 GB)
- terminal -- poc-agent -- agent loop ---HTTP---> Ollama (qwen3.5:9b)
+ terminal -- poc-agent -- agent loop ---HTTP---> Ollama (qwen3.5:4b)
                             |  OpenAI-compatible API
                             +- your project files + git
 ```
@@ -34,7 +34,7 @@ sudo systemctl restart ollama
 ```
 
 ```bash
-ollama pull qwen3.5:9b
+ollama pull qwen3.5:4b
 ```
 
 `ollama ps` (while a request is running) shows whether the model fits on the GPU. If much of it
@@ -125,7 +125,7 @@ You can also pass the folder: `poc-agent path/to/project`.
 | --- | --- |
 | `--tunnel USER@ADDRESS`, `--no-tunnel` | Model machine to connect to; never open a tunnel |
 | `--model-url` / `MODEL_URL` | Any OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`) |
-| `--model` / `MODEL_NAME` | Model on that server (default: the one chosen with `/model`, else `qwen3.5:9b`) |
+| `--model` / `MODEL_NAME` | Model on that server (default: the one chosen with `/model`, else `qwen3.5:4b`) |
 | `MODEL_API_KEY` | Sent as a bearer token, if your server needs one |
 | `--auto-accept` | Accept edits without asking |
 | `-c` / `--continue` | Continue the latest session for the folder |
@@ -246,8 +246,9 @@ Each request you make may spend at most:
 | `requests` | 80 | Replies asked of the model, including summaries and repairs |
 | `minutes` | 30 | Time working. Time spent waiting for your answers is left out |
 | `tokens` | 60000 | Tokens written by the model, as the server reports them |
+| `reply` | 180 | Seconds one reply from the model may take; a reply that runs on is cut off |
 
-`/limits` shows them, `/limits minutes 10` or `/limits tokens off` changes one for all your
+`/limits` shows them, `/limits minutes 10` or `/limits reply off` changes one for all your
 projects, and `/limits reset` restores the defaults. A project file can only lower them:
 `/config set limits minutes=10 requests=20`.
 
@@ -440,9 +441,9 @@ the average of three passes with thinking off, and a single pass with it on. Eac
 
 | Model | Passed, thinking off | Time | Passed, thinking on | Time | On GPU |
 | --- | --- | --- | --- | --- | --- |
-| `qwen3.5:4b` | 35/36 | 111 s | 11/12 | 244 s | 100% |
+| `qwen3.5:4b` (default) | 35/36 | 111 s | 11/12 | 244 s | 100% |
 | `mimo-v2.6:9b` | 33/36 | 229 s | 11/12 | 378 s | 88-100% |
-| `qwen3.5:9b` (default) | 33/36 | 361 s | 10/12 | 490 s | 88% |
+| `qwen3.5:9b` | 33/36 | 361 s | 10/12 | 490 s | 88% |
 
 With thinking off, over 36 runs:
 

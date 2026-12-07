@@ -311,9 +311,12 @@ class Session:
         self.life.check()
         self.life.to(State.THINKING)
 
+        started = self.life.clock()
+
         def arriving(kind, text):
             self.ui.delta(kind, text)
             self.life.check_time()  # a reply that goes on and on is cut off too
+            self.life.check_reply(started)
 
         self.ui.thinking(label)
         text, calls = self._chat(self.messages, specs, on_delta=arriving, think=self.think != "off")
