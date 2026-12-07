@@ -161,7 +161,6 @@ the agent.
 | Command | Does |
 | --- | --- |
 | `/plan <request>`, `/plan on\|off` | Agree on numbered steps first (see below) |
-| `/check <command>`, `/check now\|off` | Command to run after the agent's edits |
 | `/permissions ...` | What runs unasked in this project, and what never runs (see below) |
 | `/model [n\|name]` | List the models on the server, or switch |
 | `/fetch <url>` | Read a web page into the conversation (see below) |
@@ -178,6 +177,7 @@ the agent.
 | `/auto on\|off` | Toggle auto-accept for edits |
 | `/init` | Make the folder a git repository |
 | `/think on\|hidden\|off` | Same choice as `--think`; `off` is fastest, with less careful answers |
+| `/clear` | Clear the screen. The conversation and what the agent remembers are kept |
 | `/new` | Start a fresh conversation |
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
 | `/doctor` | Check the model server and git, and send a test request |
@@ -230,7 +230,7 @@ commands still ask while auto-accept is on, after a web page was read, and after
 
 ### Task states and limits
 
-A task is always in one state: starting, thinking, using tools, waiting for you, checking,
+A task is always in one state: starting, thinking, using tools, waiting for you,
 summarising or ended. The allowed changes between them are listed in `app/lifecycle.py`, and any
 other change is treated as a bug.
 
@@ -238,7 +238,7 @@ Each request you make may spend at most:
 
 | Limit | Default | Counts |
 | --- | --- | --- |
-| `requests` | 80 | Replies asked of the model, including summaries and repairs |
+| `requests` | 80 | Replies asked of the model, including summaries |
 | `minutes` | 30 | Time working. Time spent waiting for your answers is left out |
 | `tokens` | 60000 | Tokens written by the model, as the server reports them |
 | `reply` | 180 | Seconds one reply from the model may take; a reply that runs on is cut off |
@@ -251,7 +251,7 @@ At a limit the task stops and is logged as `out of budget`; say `continue` to go
 budget. A reply being written and a running command are cut off when the time runs out. The request
 and token limits are checked before the next request, so the last reply can go over the token limit.
 The time limit cannot interrupt a server that has stopped sending anything; use Ctrl+C. The older
-limits still apply: 25 steps per plan step or repair, and 3 repair attempts.
+limits still apply: 25 steps per plan step.
 
 ### Tool contracts
 
@@ -262,9 +262,8 @@ conversion made is a whole number written as text, such as `"40"`.
 
 ### Task log
 
-`/tasks` lists the recent requests in this folder and how each ended: `finished`, `check failed`,
-`check not run`, `unfinished`, `stopped`, `out of budget`, `model error` or `crashed`. `finished` means the model
-completed its work, and the check passed if one ran; without a check, nothing proves the result.
+`/tasks` lists the recent requests in this folder and how each ended: `finished`, `unfinished`, `stopped`, `out of budget`, `model error` or `crashed`. `finished` means the model
+completed its work. Nothing checks the result: ask the agent to run your tests, or run them yourself.
 `/tasks 1` shows every step of the latest one: the tool, its target, who allowed it, how it ended
 and the exit code or error, then how long was spent in each state. `/tasks stats` totals these for each model.
 
@@ -278,23 +277,12 @@ or command output. A secret typed into a request or a command would be in it.
 change while it plans. Answer `y` to start, Enter to cancel, or type what to change. The steps are
 then done one at a time with a checklist, and one `/undo` reverts them all.
 
-### Automatic check
-
-Set a command that tells whether the project still works:
-
-```
-/check python -m unittest
-```
-
-After a request in which the agent edited files, it runs. If it fails, the output goes back to the
-agent to fix, up to three times.
-
 ### Running without being asked
 
-Two things skip the approval question: the check command, and commands your permissions allow (see
-Permissions). Both run the project's code,
-which the agent may have edited, so **when edits are auto-accepted you are asked anyway**. These
-settings live in `~/.poc-agent/projects/`, outside your project.
+The agent never runs anything on its own after editing: no build, test or check. A command runs
+only when you approve it, or when a permission you gave allows it (see Permissions). Those
+commands run code the agent may have edited, so **when edits are auto-accepted you are asked
+anyway**. Your permissions live in `~/.poc-agent/projects/`, outside your project.
 
 ### Project settings
 
@@ -306,7 +294,6 @@ You can edit it by hand (changes apply to the next request) or with `/config set
   "model": "qwen3.5:4b",
   "think": "off",
   "mode": "ask",
-  "check": "python -m pytest -q",
   "autocompact": 70,
   "web": false,
   "skip": ["coverage", "target"]
@@ -316,17 +303,14 @@ You can edit it by hand (changes apply to the next request) or with `/config set
 | Name | Meaning |
 | --- | --- |
 | `model`, `think`, `mode` | What to start with. `mode` can be `ask` or `plan` |
-| `check` | Command to run after the agent's edits |
 | `autocompact` | Percentage of memory at which to summarise, or `0` |
 | `web` | `false` stops the agent asking to read web pages (`/fetch` still works) |
 | `skip` | Folder names left out of listings, search and `@` |
 
-Command-line options win over the file, and the file wins over your own saved choices. Your own
-`/check` wins over the file's.
+Command-line options win over the file, and the file wins over your own saved choices.
 
 Because the file may come with a cloned project, it is not trusted: it **cannot allow commands or
-turn on auto-accept**, its check command runs only after you approve that exact command (again if
-it changes), and the agent's edits to the file always ask. Project instructions for the model go
+turn on auto-accept**, and the agent's edits to the file always ask. Project instructions for the model go
 in `AGENTS.md`, and your private choices stay in `~/.poc-agent/`.
 
 ### Permissions

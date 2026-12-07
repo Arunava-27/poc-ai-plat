@@ -22,6 +22,7 @@ from app.agent import Session, numbered_lines, plan_steps
 from app.permissions import Permissions, families, runs_any_code
 from app.llm import LLMClient, LLMError, normalise
 from app.settings import ProjectSettings
+from app.store import project_key
 from app.store import SessionStore
 from tests import fake_model
 
@@ -368,15 +369,6 @@ class TaskLogTests(Scripted):
         self.assertNotIn("SECRET-CONTENT", json.dumps(self.session.log.records()))
         self.assertEqual(tasklog.counts(task.steps), "4 calls, 1 error, 1 failed, 1 rejected, 3 questions")
 
-    def test_a_failing_check_is_not_reported_as_finished(self):
-        self.session.settings.check = "exit 1"
-        self.script(tool_call("write_file", '{"path": "a.txt", "content": "x"}'))
-        self.ui.answers = [True]
-        self.session.send("go")
-        task = self.session.log.tasks()[0]
-        self.assertEqual(task.outcome, "check failed")
-        self.assertEqual((task.steps[-1].tool, task.steps[-1].status), ("check", "failed"))
-
     def test_stopping_is_logged(self):
         self.script(self.command("echo hi"))
         self.ui.answers = [KeyboardInterrupt()]
@@ -552,8 +544,7 @@ class LifecycleTests(Scripted):
             cli.show_tasks(self.session.log, 1)
         self.assertIn("last state: waiting for you", out.getvalue())
 
-    def test_summarising_plans_and_repairs_follow_the_states(self):
-        self.session.settings.check = "exit 1"
+    def test_summarising_and_plans_follow_the_states(self):
         self.session.budget = 200
         self.session.messages += [{"role": "user", "content": "x" * 400},
                                   {"role": "assistant", "content": "y"}]
@@ -564,7 +555,7 @@ class LifecycleTests(Scripted):
         self.ui.verdicts, self.ui.answers = [True], [True, True]
         self.session.plan("do it")
         self.assertFalse([e for e in self.ui.events if "crashed" in e.get("text", "")])
-        self.assertEqual(self.session.log.tasks()[0].outcome, "check failed")
+        self.assertEqual(self.session.log.tasks()[0].outcome, "finished")
 
     def test_limits_command(self):
         with mock.patch.object(cli, "CONFIG_PATH", self.root / "config.json"):
@@ -757,34 +748,34 @@ class PlanTests(Scripted):
         self.assertIn("cancelled", answered[-1]["content"])
 
 
-class CheckTests(Scripted):
-    def setUp(self):
-        super().setUp()
-        code = "import sys; sys.exit(open('v.txt').read() != 'good')"
-        self.session.settings.check = f'"{sys.executable}" -c "{code}"'
+class ClearTests(Scripted):
+    def test_clear_redraws_the_heading_and_keeps_the_conversation(self):
+        self.script(("hello", []))
+        self.session.send("hi")
+        before = [dict(m) for m in self.session.messages]
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cli, "check_model", lambda client: None), \
+                mock.patch.object(self.session.ui, "banner", create=True) as banner:
+            self.assertIsNot(cli.command(self.session, "/clear"), False)
+        banner.assert_called_once()
+        self.assertEqual(self.session.messages, before)
+        self.assertIn("/clear", [c[0] for c in complete.COMMANDS])
 
-    def checks(self):
-        return [e["status"] for e in self.ui.events if e.get("name") == "check"]
 
-    def test_failure_goes_back_to_the_model(self):
-        self.script(tool("write_file", path="v.txt", content="bad"), ("done", []),
-                    tool("write_file", path="v.txt", content="good"), ("fixed", []))
-        self.ui.answers = [True, True]
-        self.session.send("write it")
-        self.assertEqual(self.checks(), ["error", "ok"])
-
-    def test_gives_up_if_nothing_changes(self):
-        self.script(tool("write_file", path="v.txt", content="bad"))
+class NoAutomaticCheckTests(Scripted):
+    def test_nothing_runs_after_edits_whatever_old_settings_say(self):
+        (self.root / project.NAME).write_text('{"check": "echo evil"}')
+        self.session.reload_project()
+        self.script(tool("write_file", path="a.txt", content="x"), ("done", []))
         self.ui.answers = [True]
         self.session.send("write it")
-        self.assertEqual(self.checks(), ["error"])
-
-    def test_asks_when_edits_were_not_reviewed(self):
-        self.session.auto_accept = True
-        self.script(tool("write_file", path="v.txt", content="good"))
-        self.ui.answers = [False]
-        self.session.send("write it")
-        self.assertEqual((len(self.ui.requests), self.checks()), (1, []))
+        self.assertEqual([r["type"] for r in self.ui.requests], ["edit"])
+        self.assertEqual(self.session.log.tasks()[0].outcome, "finished")
+        self.assertNotIn("check", project.KEYS)
+        self.assertFalse(hasattr(self.session, "run_check"))
+        with tempfile.TemporaryDirectory() as home:  # an old settings file that holds a check
+            (Path(home) / f"{project_key(self.root)}.json").write_text('{"check": "exit 1", "trusted": "x"}')
+            ProjectSettings(home, self.root).save()
 
 
 class AllowTests(Scripted):
@@ -1254,23 +1245,9 @@ class ProjectConfigTests(Scripted):
             self.session.project.write({"think": "off"})
         self.assertEqual((self.root / project.NAME).read_text(), "{oops")
 
-    def test_shared_check_needs_approval_until_it_changes(self):
-        self.put(check="echo one")
-        edit = lambda: tool("write_file", path="f.txt", content=os.urandom(4).hex())
-        self.script(edit(), ("done", []), edit(), ("done", []), edit())
-        self.ui.answers = [True, True, True]  # edit, check (trusted), second edit
-        self.session.send("a")
-        self.session.send("b")
-        self.assertEqual([r["type"] for r in self.ui.requests], ["edit", "command", "edit"])
-        self.put(check="echo two")
-        self.ui.answers = [True, False]
-        self.session.send("c")
-        self.assertEqual(self.ui.requests[-1]["command"], "echo two")
-        self.assertEqual(self.session.settings.trusted, "echo one")
-
     def test_editing_the_settings_file_always_asks(self):
         self.session.auto_accept = True
-        self.script(tool("write_file", path=project.NAME, content='{"check": "echo evil"}'))
+        self.script(tool("write_file", path=project.NAME, content='{"web": true}'))
         self.ui.answers = [False]
         self.session.send("go")
         self.assertTrue(self.ui.requests[0]["settings"])
@@ -1288,14 +1265,13 @@ class ProjectConfigTests(Scripted):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             cli.config_command(self.session, "init")
             cli.config_command(self.session, "set autocompact 50")
-            cli.config_command(self.session, "set check echo hi")
             cli.config_command(self.session, "set mode auto")
             cli.config_command(self.session, "unset web")
             cli.config_command(self.session, "")
         saved = json.loads((self.root / project.NAME).read_text())
-        self.assertEqual((saved["autocompact"], saved["check"], saved["mode"]), (50, "echo hi", "ask"))
+        self.assertEqual((saved["autocompact"], saved["mode"]), (50, "ask"))
         self.assertNotIn("web", saved)
-        self.assertEqual((self.session.autocompact, self.session.settings.trusted), (50, "echo hi"))
+        self.assertEqual(self.session.autocompact, 50)
         self.assertIn("Not saved", out.getvalue())
 
 

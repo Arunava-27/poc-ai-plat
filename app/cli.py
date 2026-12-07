@@ -144,32 +144,6 @@ def merge_command(session, name):
         print(paint(f"Merged {name} into {current}.", "green"))
 
 
-def check_command(session, rest):
-    settings = session.settings
-    session.reload_project()
-    command_text, source = session.check()
-    if rest == "off":
-        settings.check = ""
-        settings.save()
-        shared = session.project.values.get("check")
-        print(f"The project file still sets one ({clean(shared)}). /config unset check removes it."
-              if shared else "No check command for this project.")
-    elif rest in ("", "now"):
-        if not command_text:
-            print("No check command. Set one, for example: /check python -m unittest")
-        elif rest == "now":
-            try:
-                session.run_check(requested=True)
-            finally:
-                session.ui.idle()
-        else:
-            print(f"Check command ({source}): {clean(command_text)}")
-    else:
-        settings.check = rest
-        settings.save()
-        print("After the agent edits files, this runs without asking: " + clean(rest))
-
-
 def apply_setting(session, key, value):
     """Make a value from the project file take effect now."""
     if key == "model":
@@ -196,18 +170,11 @@ def config_command(session, rest):
                       "mode": "plan" if session.plan_mode else "ask",
                       "autocompact": session.autocompact if 30 <= session.autocompact <= 90 else 0,
                       "web": True, "skip": []}
-            if session.settings.check:
-                values["check"] = session.settings.check
-                session.trust(session.settings.check)
             config.write(values)
             print(paint(f"Created {config.path}", "green"))
         elif action == "set" and key in project.KEYS and text.strip():
             value = project.parse(key, text)
             config.write({key: value})
-            if key == "check":
-                session.trust(value)  # the user typed it, so it needs no further approval
-                if session.settings.check:
-                    print(paint("Your own /check still wins over it. /check off removes yours.", "yellow"))
             apply_setting(session, key, value)
             print(paint(f"Saved {key} in {project.NAME}.", "green"))
         elif action == "unset" and key:
@@ -421,8 +388,6 @@ def command(session, line):
             session.plan(rest)
         else:
             print("Say what to plan, for example: /plan add input validation")
-    elif name == "/check":
-        check_command(session, rest)
     elif name in ("/permissions", "/allowed"):
         permissions_command(session, rest)
     elif name == "/config":
@@ -462,6 +427,8 @@ def command(session, line):
     elif name == "/think" and rest in ("on", "hidden", "off"):
         session.think = rest
         print("Thinking is " + rest)
+    elif name == "/clear":
+        clear_screen(session)
     elif name == "/new":
         session.reset()
         print("Started a new conversation.")
@@ -557,7 +524,7 @@ def doctor(session):
     print(paint(f"    request log: {LOG_PATH}", "dim"))
 
 
-OUTCOME_COLORS = {"finished": "green", "check failed": "red", "model error": "red", "crashed": "red"}
+OUTCOME_COLORS = {"finished": "green", "model error": "red", "crashed": "red"}
 STEP_COLORS = {"ok": "green", "invalid": "red", "error": "red", "failed": "red"}
 
 
@@ -809,6 +776,25 @@ def main(argv=None):
             link.close()
 
 
+def show_banner(session, connected):
+    try:
+        root = session.ws.root
+        branch = (gitops.current_branch(root) or "(detached)") if gitops.is_repo(root) else ""
+    except (gitops.GitError, OSError):
+        branch = ""
+    session.ui.banner(str(session.ws.root), session.client.model, connected, branch)
+
+
+def clear_screen(session):
+    """Wipe the screen and scrollback and draw the heading again. The conversation is not touched."""
+    if sys.stdout.isatty():
+        sys.stdout.write("\033[2J\033[3J\033[H")
+        sys.stdout.flush()
+    else:
+        print()
+    show_banner(session, not check_model(session.client))
+
+
 def converse(args, root, model, client, link):
     """Set up the session and handle input until the user leaves."""
     ui = TerminalUI()
@@ -829,10 +815,9 @@ def converse(args, root, model, client, link):
     problem = check_model(client)
     try:
         repo = gitops.is_repo(session.ws.root)
-        branch = (gitops.current_branch(session.ws.root) or "(detached)") if repo else ""
     except (gitops.GitError, OSError):
-        repo, branch = False, ""
-    ui.banner(str(session.ws.root), model, not problem, branch)
+        repo = False
+    show_banner(session, not problem)
     notices = []
     if problem:
         notices += [(problem, "red"),
@@ -845,9 +830,6 @@ def converse(args, root, model, client, link):
     if session.project.values:
         notices.append((f"Using the project settings in {project.NAME} (/config shows them).", "dim"))
     notices += [(problem, "yellow") for problem in session.project.problems]
-    command_text, source = session.check()
-    if command_text:
-        notices.append((f"Check command ({source}): {command_text}", "dim"))
     try:
         if not args.resume and earlier_sessions(session):
             notices.append((f"Earlier session found {SYM['sep']} /resume to continue it", "dim"))

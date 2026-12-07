@@ -12,7 +12,6 @@ MAX_MATCHES = 50
 COMMANDS = [
     ("/plan", "<request>|on|off", "agree on numbered steps first, then do them one by one", False),
     ("/mode", "ask|auto|plan", "how edits happen (or press Shift+Tab)", True),
-    ("/check", "<command>|now|off", "run this after the agent's edits; failures go back to it", True),
     ("/permissions", "[allow|deny|share|remove|clear]", "what runs unasked here, and what never runs", True),
     ("/model", "[name]", "list the models on the server, or switch", True),
     ("/fetch", "<url>", "read a web page into the conversation", False),
@@ -31,6 +30,7 @@ COMMANDS = [
     ("/auto", "on|off", "accept edits without asking (commands always ask)", False),
     ("/init", "", "make this folder a git repository", True),
     ("/think", "on|hidden|off", "show the model's thinking, hide it, or turn it off", False),
+    ("/clear", "", "clear the screen; the conversation is kept", True),
     ("/new", "", "start a fresh conversation", True),
     ("/sessions", "", "saved conversations for this folder", True),
     ("/resume", "[n]", "continue a saved conversation (default: the latest)", True),
@@ -43,7 +43,7 @@ COMMANDS = [
 ]
 
 CHOICES = {"/plan": ["on", "off"], "/mode": ["ask", "auto", "plan"], "/auto": ["on", "off"],
-           "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"], "/check": ["now", "off"],
+           "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"],
            "/permissions": ["allow", "deny", "share", "remove", "clear"], "/config": ["init", "set", "unset"],
            "/tasks": ["stats"],
            "/limits": ["requests", "minutes", "tokens", "reply", "reset"]}

@@ -15,8 +15,7 @@ Decision = Literal["not needed", "approved", "approved for the session", "approv
                    "approved always, exact", "allowed earlier", "auto-accept", "rejected",
                    "denied by rule"]
 Status = Literal["ok", "failed", "invalid", "error", "rejected", "denied", "blocked", "stopped"]
-Outcome = Literal["finished", "unfinished", "check failed", "check not run", "stopped",
-                  "out of budget", "model error", "crashed"]
+Outcome = Literal["finished", "unfinished", "stopped", "out of budget", "model error", "crashed"]
 
 
 @dataclass
@@ -136,7 +135,7 @@ def asked(step):
 
 def tally(steps):
     """The measures used to compare models and to see how often the user had to step in."""
-    calls = [s for s in steps if s.tool != "check"]
+    calls = list(steps)
     return {"calls": len(calls),
             "invalid": sum(s.status == "invalid" for s in calls),
             "errors": sum(s.status in ("error", "failed") for s in calls),

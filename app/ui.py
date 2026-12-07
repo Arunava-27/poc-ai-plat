@@ -45,7 +45,7 @@ SYM = ({"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "�
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE and (os.name != "nt" or "WT_SESSION" in os.environ) else "|/-\\"
 
 LABELS = {"list_files": "List", "read_file": "Read", "search": "Search", "write_file": "Write",
-          "edit_file": "Edit", "run_command": "Run", "check": "Check", "propose_plan": "Plan",
+          "edit_file": "Edit", "run_command": "Run", "propose_plan": "Plan",
           "fetch_page": "Fetch"}
 
 

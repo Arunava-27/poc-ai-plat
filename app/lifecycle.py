@@ -14,18 +14,16 @@ class State(Enum):
     THINKING = "thinking"
     ACTING = "using tools"
     WAITING = "waiting for you"
-    CHECKING = "checking"
     SUMMARISING = "summarising"
     ENDED = "ended"
 
 
 NEXT = {
     State.READY: {State.THINKING, State.SUMMARISING, State.ENDED},
-    State.THINKING: {State.THINKING, State.ACTING, State.WAITING, State.CHECKING, State.SUMMARISING,
+    State.THINKING: {State.THINKING, State.ACTING, State.WAITING, State.SUMMARISING,
                      State.ENDED},
-    State.ACTING: {State.ACTING, State.THINKING, State.WAITING, State.CHECKING, State.SUMMARISING,
+    State.ACTING: {State.ACTING, State.THINKING, State.WAITING, State.SUMMARISING,
                    State.ENDED},
-    State.CHECKING: {State.THINKING, State.WAITING, State.ENDED},
     # interludes: entered with during(), which goes back to where it came from
     State.WAITING: {State.ENDED},
     State.SUMMARISING: {State.ENDED},

@@ -1,6 +1,5 @@
 """The settings file of one project, .poc-agent.json in its top folder. It can be committed and
-shared, so it is treated as untrusted: it cannot allow commands or turn on auto-accept, and a check
-command from it runs only after the user has approved that exact command.
+shared, so it is treated as untrusted: it cannot allow commands or turn on auto-accept.
 """
 import json
 from pathlib import Path
@@ -15,7 +14,6 @@ KEYS = {
     "model": ("model to use in this project", "qwen3.5:4b"),
     "think": ("on, hidden or off", "off"),
     "mode": ("mode to start in: ask or plan", "plan"),
-    "check": ("command to run after the agent's edits", "npm test"),
     "autocompact": ("summarise at this percentage of memory (30-90), or 0 for never", "70"),
     "web": ("may the agent ask to read web pages: true or false", "false"),
     "skip": ("extra folder names to leave out of listings and search", "target out"),
@@ -27,7 +25,7 @@ DENY_KINDS = ("run", "edit", "read", "web")
 
 def problem_with(key, value):
     """Why a value is not acceptable, or None."""
-    if key == "model" or key == "check":
+    if key == "model":
         good = isinstance(value, str) and value.strip() and "\0" not in value
         return None if good else "must be a non-empty text"
     if key == "think":

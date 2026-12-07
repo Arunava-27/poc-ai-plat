@@ -20,15 +20,11 @@ def write_json(path, data):
 
 
 class ProjectSettings:
-    """The check command and the always-allowed commands of one project. In memory if base is None."""
+    """The always-allowed commands and rules of one project. In memory if base is None."""
 
     def __init__(self, base=None, project=None):
         self.path = Path(base) / f"{project_key(project)}.json" if base else None
         data = read_json(self.path) if self.path else {}
-        check = data.get("check")
-        self.check = check if isinstance(check, str) else ""
-        trusted = data.get("trusted")
-        self.trusted = trusted if isinstance(trusted, str) else ""  # approved check from the project file
         rules = data.get("rules")
         self.rules = {"allow": {}, "deny": {}}
         for effect in self.rules:
@@ -41,8 +37,7 @@ class ProjectSettings:
 
     def save(self):
         if self.path:
-            write_json(self.path, {"check": self.check, "allowed": self.allowed, "trusted": self.trusted,
-                                   "rules": self.rules})
+            write_json(self.path, {"allowed": self.allowed, "rules": self.rules})
 
     def is_allowed(self, command, typed):
         """Only the very same command with the very same keyboard input counts."""
