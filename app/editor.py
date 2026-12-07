@@ -5,7 +5,7 @@ import sys
 import unicodedata
 
 from . import keys
-from .ui import SYM, style, width
+from .ui import DOCK, SYM, style, width
 
 MENU_ROWS = 8
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
@@ -310,17 +310,29 @@ def read(editor):
     """Show the box until the user submits. Raises EOFError, KeyboardInterrupt, or OSError if
     the terminal cannot be read key by key."""
     screen = Screen()
+    docked = DOCK.available()  # kept at the bottom of the window, with the output scrolling above it
     with keys.reader() as source:
-        print()
+        if docked:
+            DOCK.begin_edit()
+        else:
+            print()
         try:
             while True:
                 size = shutil.get_terminal_size()
-                screen.draw(*editor.render(width(), size.lines))
+                if docked:
+                    lines, row, column = editor.render(width(), DOCK.limit())
+                    DOCK.draw(lines, (row, column))
+                else:
+                    screen.draw(*editor.render(width(), size.lines))
                 done = editor.key(source.read())
                 if done is not None:
                     break
         finally:
-            screen.clear()
+            if docked:
+                DOCK.release()
+                print()
+            else:
+                screen.clear()
     shown = done.strip().split("\n")
     for number, line in enumerate(shown):  # leave what was sent in the scrollback
         print((style(SYM["prompt"], "accent") if number == 0 else " ") + " " + line)

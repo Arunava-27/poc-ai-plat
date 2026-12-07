@@ -913,6 +913,63 @@ class BackgroundJobTests(Scripted):
             self.session.jobs.start(self.root, *self.session.ws.command_line("echo hi"), "one too many")
 
 
+class DockTests(Base):
+    def dock(self, rows=30):
+        from app.dock import Dock
+        dock = Dock(lambda: True)
+        patch = mock.patch.object(Dock, "screen_rows", staticmethod(lambda: rows))
+        patch.start()
+        self.addCleanup(patch.stop)
+        return dock
+
+    def written(self, action):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            action()
+        return out.getvalue()
+
+    def test_the_footer_is_drawn_on_the_last_rows_and_the_cursor_is_put_back(self):
+        dock = self.dock(30)
+        text = self.written(lambda: dock.draw(["one", "two", "three"]))
+        self.assertIn("\033[1;27r", text)               # output scrolls in rows 1 to 27
+        self.assertIn("\033[28;1H\033[2Kone", text)     # the footer is on rows 28 to 30
+        self.assertIn("\033[30;1H\033[2Kthree", text)
+        self.assertTrue(text.endswith("\0338"))          # and the cursor goes back to the output
+        self.assertTrue(dock.active)
+        self.assertNotIn("27r", self.written(lambda: dock.draw(["one", "two", "three"])))  # no re-reserve
+
+    def test_a_taller_footer_makes_room_and_release_gives_the_rows_back(self):
+        dock = self.dock(30)
+        self.written(lambda: dock.draw(["a"]))
+        text = self.written(lambda: dock.draw(["a", "b", "c"]))
+        self.assertIn("\n\n\033[2A", text)              # two more rows, made by scrolling
+        self.assertIn("\033[1;27r", text)
+        done = self.written(dock.release)
+        self.assertIn("\033[r", done)
+        self.assertFalse(dock.active)
+        self.assertEqual(self.written(dock.release), "")
+
+    def test_while_editing_the_cursor_stays_in_the_footer(self):
+        dock = self.dock(30)
+        text = self.written(lambda: (dock.begin_edit(), dock.draw(["box", "text"], (1, 4))))
+        self.assertTrue(text.startswith("\0337"))        # where output continues is remembered
+        self.assertTrue(text.endswith("\033[30;5H"))     # the cursor is on the footer's second row
+        done = self.written(dock.release)
+        self.assertTrue(done.endswith("\0338"))          # and comes back to where output continues
+
+    def test_it_is_not_used_in_a_short_window_or_when_switched_off(self):
+        self.assertFalse(self.dock(10).available())
+        self.assertTrue(self.dock(30).available())
+        with mock.patch.dict(os.environ, {"POC_NODOCK": "1"}):
+            self.assertFalse(self.dock(30).available())
+
+    def test_lines_are_cut_to_the_window_without_losing_colour_resets(self):
+        cut = ui.truncate("\033[1mhello world\033[0m", 5)
+        self.assertEqual(re.sub(r"\x1b\[[0-9;]*m", "", cut), "hello")
+        self.assertTrue(cut.endswith("\033[0m"))
+        self.assertEqual(ui.truncate("short", 20), "short")
+
+
 class InputAreaTests(Base):
     def test_the_input_area_shows_what_is_typed_and_what_is_queued(self):
         ahead = typeahead.TypeAhead(typeahead.Queue(), enabled=False)

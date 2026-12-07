@@ -1,4 +1,5 @@
 """How things look in the terminal. Plain ANSI codes, no packages."""
+import atexit
 import itertools
 import os
 import re
@@ -9,6 +10,7 @@ import time
 import unicodedata
 
 from . import keys
+from .dock import Dock
 
 try:
     import readline  # line editing and history for input()
@@ -157,6 +159,10 @@ def format_markdown(text):
     return "\n".join(out)
 
 
+DOCK = Dock(lambda: key_by_key())
+atexit.register(DOCK.release)  # never leave the terminal with a scroll region set
+
+
 class Spinner:
     """An animated line with elapsed time, so a slow model is not mistaken for a hung one."""
 
@@ -165,6 +171,7 @@ class Spinner:
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.label = ""
+        self.docked = False
         self.panel = None  # lines drawn under the animation: panel(columns) -> [str]. The input area
 
     def start(self, label):
@@ -174,6 +181,7 @@ class Spinner:
             print(f"... {label} (Ctrl+C to stop)", flush=True)
             return
         self.done = threading.Event()
+        self.docked = DOCK.available()
         self.thread = threading.Thread(target=self._spin, args=(self.done,), daemon=True)
         self.thread.start()
 
@@ -183,7 +191,13 @@ class Spinner:
         return lines + (self.panel(width()) if self.panel else [])
 
     def _draw(self, lines):
-        """The animation and the input area under it, leaving the cursor at the start of the first line."""
+        """The animation and the input area under it. In a tall enough terminal they are kept at the
+        bottom of the screen while output scrolls above; otherwise they follow the output."""
+        if self.docked:
+            if not DOCK.active:
+                sys.stdout.write("\033[?25l")
+            DOCK.draw([truncate(line, width()) for line in lines])
+            return
         sys.stdout.write("\r\033[J\033[?25l" + "\n".join(lines))
         if len(lines) > 1:
             sys.stdout.write(f"\033[{len(lines) - 1}A")
@@ -205,10 +219,10 @@ class Spinner:
     def write(self, text):
         """Print above the animation and the input area, which carry on below it."""
         with self.lock:
-            if self.thread:
+            if self.thread and not self.docked:
                 sys.stdout.write("\r\033[J")
             print(text, flush=True)
-            if self.thread:
+            if self.thread and not self.docked:
                 self._draw(self._lines(getattr(self, "frame", FRAMES[0]), getattr(self, "seconds", 0)))
 
     def stop(self):
@@ -216,8 +230,28 @@ class Spinner:
             self.done.set()
             self.thread.join()
             self.thread = None
-            sys.stdout.write("\r\033[J\033[?25h")
+            if self.docked:
+                DOCK.release()
+                sys.stdout.write("\033[?25h")
+            else:
+                sys.stdout.write("\r\033[J\033[?25h")
             sys.stdout.flush()
+
+
+def truncate(line, columns):
+    """A line cut to the window by visible characters, keeping its colour codes."""
+    out, seen, pieces = [], 0, re.split(r"(\x1b\[[0-9;]*m)", line)
+    for piece in pieces:
+        if piece.startswith("\x1b["):
+            out.append(piece)
+            continue
+        for char in piece:
+            cells = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+            if seen + cells > columns:
+                return "".join(out) + "\033[0m"
+            out.append(char)
+            seen += cells
+    return "".join(out)
 
 
 def queue_panel(ahead, columns):

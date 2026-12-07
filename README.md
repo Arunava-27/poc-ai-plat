@@ -228,6 +228,10 @@ how many messages are queued show on the line that says the agent is thinking.
   can never answer it. A half-typed message is offered again at the next prompt.
 - Without a real terminal (or with `POC_PLAIN` set) there is no type-ahead; `/queue add` still works.
 
+The input box is kept on the last rows of the window, both when you are typing a request and while
+the agent works: its output scrolls above it. This needs a terminal at least 16 rows tall; in a
+smaller one, or with `POC_NODOCK=1` set, the box follows the output instead.
+
 ### Background commands
 
 For a server, a watcher or a slow test run, the agent can start a command in the background and
