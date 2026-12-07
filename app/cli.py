@@ -21,7 +21,7 @@ from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore, project_key
 from .tools import bash_override, clip
-from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, read_prompt, style, width
+from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, queue_panel, read_prompt, style, width
 from .usage import bar, count, describe, read_log, since, totals
 
 KEYS = """
@@ -962,12 +962,12 @@ leftover = []  # text half typed when the last task ended, offered again at the 
 def typing_ahead(session, keep):
     """Let the user type while the agent works; what they send is queued."""
     ahead = typeahead.TypeAhead(session.queue, enabled=key_by_key())
-    session.ui.spinner.extra = lambda room: typeahead.hint(ahead, room)
+    session.ui.spinner.panel = lambda columns: queue_panel(ahead, columns)
     try:
         with ahead:
             yield
     finally:
-        session.ui.spinner.extra = None
+        session.ui.spinner.panel = None
         if ahead.text():
             keep.append(ahead.text())
 

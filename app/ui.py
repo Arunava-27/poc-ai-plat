@@ -165,7 +165,7 @@ class Spinner:
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.label = ""
-        self.extra = None  # text to show after the elapsed time: extra(room) -> str
+        self.panel = None  # lines drawn under the animation: panel(columns) -> [str]. The input area
 
     def start(self, label):
         self.stop()
@@ -177,37 +177,84 @@ class Spinner:
         self.thread = threading.Thread(target=self._spin, args=(self.done,), daemon=True)
         self.thread.start()
 
+    def _lines(self, frame, seconds):
+        hint = "Ctrl+C to stop" if seconds < 90 else "slow: check poc-monitor on the model machine"
+        lines = [style(f"{frame} {self.label} {seconds}s  ({hint})"[:width() - 1], "magenta")]
+        return lines + (self.panel(width()) if self.panel else [])
+
+    def _draw(self, lines):
+        """The animation and the input area under it, leaving the cursor at the start of the first line."""
+        sys.stdout.write("\r\033[J\033[?25l" + "\n".join(lines))
+        if len(lines) > 1:
+            sys.stdout.write(f"\033[{len(lines) - 1}A")
+        sys.stdout.write("\r")
+        sys.stdout.flush()
+
     def _spin(self, done):
         began = time.monotonic()
         for frame in itertools.cycle(FRAMES):
-            seconds = int(time.monotonic() - began)
-            hint = "Ctrl+C to stop" if seconds < 90 else "slow: check poc-monitor on the model machine"
-            line = f"{frame} {self.label} {seconds}s  ({hint})"
-            if self.extra:
-                line += self.extra(max(0, width() - len(line) - 1))
-            line = line[:width() - 1]
             with self.lock:
                 if done.is_set():
                     return
-                sys.stdout.write("\r\033[2K" + style(line, "magenta"))
-                sys.stdout.flush()
+                self.frame = frame
+                self.seconds = int(time.monotonic() - began)
+                self._draw(self._lines(frame, self.seconds))
             if done.wait(0.12):
                 return
 
     def write(self, text):
-        """Print a line above the animation, which carries on below it."""
+        """Print above the animation and the input area, which carry on below it."""
         with self.lock:
             if self.thread:
-                sys.stdout.write("\r\033[2K")
+                sys.stdout.write("\r\033[J")
             print(text, flush=True)
+            if self.thread:
+                self._draw(self._lines(getattr(self, "frame", FRAMES[0]), getattr(self, "seconds", 0)))
 
     def stop(self):
         if self.thread:
             self.done.set()
             self.thread.join()
             self.thread = None
-            sys.stdout.write("\r\033[2K")
+            sys.stdout.write("\r\033[J\033[?25h")
             sys.stdout.flush()
+
+
+def queue_panel(ahead, columns):
+    """The input area shown while the agent works: a box with what is being typed."""
+    if not ahead or not ahead.source:
+        return []
+    inner = columns - 4
+    waiting = len(ahead.queue)
+    right = f"{waiting} queued" if waiting else ""
+    room = max(4, inner - len(right) - 3)
+    typed = ahead.text()
+    if typed:
+        shown, used = [], 0
+        for char in reversed(typed):  # the end of what was typed, so the cursor stays in view
+            cells = 2 if unicodedata.east_asian_width(char) in "WF" else 1
+            if used + cells > room - 1:
+                break
+            shown.append(char)
+            used += cells
+        body, color = "".join(reversed(shown)) + SYM["full"], "bold"
+        used += 1
+    else:
+        body = "Type a message to queue it, Enter to send"[:room]
+        color, used = "dim", len(body)
+    gap = " " * max(1, inner - 2 - used - len(right))
+    mark = style(SYM["prompt"], "accent")
+    top = style(SYM["tl"] + SYM["h"] * (inner + 2) + SYM["tr"], "dim")
+    middle = (style(SYM["v"], "dim") + " " + mark + " " + style(clean(body), color) + gap
+              + style(right, "yellow") + " " + style(SYM["v"], "dim"))
+    bottom = style(SYM["bl"] + SYM["h"] * (inner + 2) + SYM["br"], "dim")
+    waiting_lines = []
+    for number, text in enumerate(ahead.queue.items[:3], 1):  # what is already queued, above the box
+        text = clean(text).replace("\n", " ")
+        waiting_lines.append(style(f"  {number}. {text}"[:columns - 1], "dim"))
+    if waiting > 3:
+        waiting_lines.append(style(f"  and {waiting - 3} more", "dim"))
+    return waiting_lines + [top, middle, bottom]
 
 
 def key_by_key():

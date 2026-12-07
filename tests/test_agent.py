@@ -913,6 +913,31 @@ class BackgroundJobTests(Scripted):
             self.session.jobs.start(self.root, *self.session.ws.command_line("echo hi"), "one too many")
 
 
+class InputAreaTests(Base):
+    def test_the_input_area_shows_what_is_typed_and_what_is_queued(self):
+        ahead = typeahead.TypeAhead(typeahead.Queue(), enabled=False)
+        self.assertEqual(ui.queue_panel(ahead, 60), [])  # no reader, no input area
+        ahead.source = object()
+        plain = lambda lines: [re.sub(r"\x1b\[[0-9;]*m", "", line) for line in lines]
+        empty = plain(ui.queue_panel(ahead, 60))
+        self.assertEqual(len(empty), 3)
+        self.assertIn("Type a message", empty[1])
+        for key in "hello":
+            ahead.handle(("char", key))
+        ahead.handle("enter")
+        ahead.queue.add("second")
+        ahead.handle(("char", "x"))
+        shown = plain(ui.queue_panel(ahead, 60))
+        self.assertEqual([len(line) for line in shown[-3:]], [60, 60, 60])  # a box that fits the window
+        self.assertIn("1. hello", shown[0])
+        self.assertIn("2. second", shown[1])
+        self.assertIn("x", shown[-2])
+        self.assertIn("2 queued", shown[-2])
+        for number in range(5):
+            ahead.queue.add(f"m{number}")
+        self.assertIn("and 4 more", plain(ui.queue_panel(ahead, 60))[3])
+
+
 class ClearTests(Scripted):
     def test_clear_redraws_the_heading_and_keeps_the_conversation(self):
         self.script(("hello", []))
