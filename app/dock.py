@@ -40,6 +40,10 @@ class Dock:
         return max(3, self.screen_rows() // 2)
 
     def _emit(self, text):
+        log = os.environ.get("POC_DOCKLOG")  # a debugging aid: every write, with the terminal size
+        if log:
+            with open(log, "a", encoding="utf-8") as out:
+                out.write(f"{self.screen_rows()}x{shutil.get_terminal_size().columns} {text!r}\n")
         sys.stdout.write(text)
         sys.stdout.flush()
 
