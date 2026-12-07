@@ -32,6 +32,8 @@ COMMANDS = [
     ("/think", "on|hidden|off", "show the model's thinking, hide it, or turn it off", False),
     ("/queue", "[add|remove|clear|run]", "messages waiting for the agent (type while it works)", True),
     ("/jobs", "[output n|stop n|stop all]", "commands the agent runs in the background", True),
+    ("/memory", "[add|remove|clear]", "what the agent remembers about this project", True),
+    ("/skills", "[show name]", "instructions the agent loads when a task fits", True),
     ("/clear", "", "clear the screen; the conversation is kept", True),
     ("/new", "", "start a fresh conversation", True),
     ("/sessions", "", "saved conversations for this folder", True),
@@ -47,7 +49,7 @@ COMMANDS = [
 CHOICES = {"/plan": ["on", "off"], "/mode": ["ask", "auto", "plan"], "/auto": ["on", "off"],
            "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"],
            "/permissions": ["allow", "deny", "share", "remove", "clear"], "/config": ["init", "set", "unset"],
-           "/tasks": ["stats"], "/queue": ["add", "remove", "clear", "run"], "/jobs": ["output", "stop"],
+           "/tasks": ["stats"], "/queue": ["add", "remove", "clear", "run"], "/jobs": ["output", "stop"], "/memory": ["add", "remove", "clear"], "/skills": ["show"],
            "/limits": ["requests", "minutes", "tokens", "reply", "reset"]}
 
 MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]*)|([^\s"]*))$')

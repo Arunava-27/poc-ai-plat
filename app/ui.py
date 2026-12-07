@@ -48,7 +48,7 @@ FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE and (os.name != "nt" or "WT
 
 LABELS = {"list_files": "List", "read_file": "Read", "search": "Search", "write_file": "Write",
           "edit_file": "Edit", "run_command": "Run", "start_background": "Start", "read_background": "Job",
-          "stop_background": "Stop", "propose_plan": "Plan",
+          "stop_background": "Stop", "propose_plan": "Plan", "remember": "Remember", "use_skill": "Skill",
           "fetch_page": "Fetch"}
 
 

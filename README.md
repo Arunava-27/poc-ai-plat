@@ -179,6 +179,8 @@ the agent.
 | `/think on\|hidden\|off` | Same choice as `--think`; `off` is fastest, with less careful answers |
 | `/queue [add\|remove\|clear\|run]` | Messages waiting for the agent (see below) |
 | `/jobs [output n\|stop n\|stop all]` | Commands the agent runs in the background (see below) |
+| `/memory [add\|remove\|clear]` | What the agent remembers about this project (see below) |
+| `/skills [show name]` | Instructions the agent loads when a task fits (see below) |
 | `/clear` | Clear the screen. The conversation and what the agent remembers are kept |
 | `/new` | Start a fresh conversation |
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
@@ -243,6 +245,29 @@ it ends, you stop it, or you quit. It can then read the latest output and stop i
 - At most 5 run at once, each keeps its last 100,000 characters of output, and all are stopped when
   poc-agent exits. Ctrl+C stops the agent's task, not the jobs.
 - Allowing "this command" for the session or project covers starting it in the background too.
+
+### Memory and skills
+
+**Memory.** The agent keeps short notes about a project between conversations, such as how to run the tests or a
+convention you asked for. It saves one with the `remember` tool, and every note is shown on screen when it is
+saved. The notes are put in its instructions at the start of each task.
+- `/memory` lists them, `/memory add <note>` adds one of your own, `/memory remove <n>` and `/memory clear`
+  take them away. They are yours: nothing is hidden from you.
+- Notes are stored in `~/.poc-agent/memory/`, one file per project. They are never put in the project folder,
+  so they are not committed or shared.
+- A note is one sentence of at most 300 characters, at most 30 per project. Anything that looks like a password
+  or key is refused, and once a web page has been read in a conversation nothing more is remembered from it.
+
+**Skills.** A skill is a markdown file with instructions for a kind of task, such as cutting a release or reviewing
+a change. Only its name and one line describing it are in the agent's instructions; when a task fits, the agent
+loads the whole file with `use_skill`.
+- Project skills are in `.poc-agent/skills/<name>.md` and can be committed and shared. Your own are in
+  `~/.poc-agent/skills/`. A project skill replaces a personal one of the same name.
+- The one-line description is a `description:` line, or else the first line of the file. Names use lower-case
+  letters, digits, `-` and `_`.
+- `/skills` lists them and `/skills show <name>` prints one. The agent can write a new one with its normal file
+  tools, so you approve it like any other edit.
+- Skills are instructions from the project: treat a skills folder from someone else like an `AGENTS.md` file.
 
 ### Running commands
 

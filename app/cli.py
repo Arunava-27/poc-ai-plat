@@ -12,7 +12,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops, lifecycle, project, tasklog, tools, tunnel, typeahead
+from . import editor, gitops, lifecycle, memory, project, tasklog, tools, tunnel, typeahead
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from . import providers
@@ -58,6 +58,7 @@ THINKING = ("on", "hidden", "off")
 
 LOG_PATH = Path.home() / ".poc-agent" / "requests.log"
 SESSIONS_PATH = Path.home() / ".poc-agent" / "sessions"
+MEMORY_PATH = Path.home() / ".poc-agent" / "memory"
 PROJECTS_PATH = Path.home() / ".poc-agent" / "projects"
 TASKS_PATH = Path.home() / ".poc-agent" / "tasks"
 CONFIG_PATH = Path.home() / ".poc-agent" / "config.json"
@@ -224,6 +225,51 @@ def queue_command(session, rest):
         print(f"  {number}. {clean(tasklog.short(text, max(20, width() - 8)))}")
     if queue.held:
         print(paint("  Paused: the last task did not finish. /queue run continues, /queue clear drops them.", "yellow"))
+
+
+def memory_command(session, rest):
+    """What the agent remembers about this project: shown in its prompt, and always yours to change."""
+    notes = session.notes
+    action, _, argument = rest.partition(" ")
+    argument = argument.strip()
+    if action == "add" and argument:
+        saved, message = notes.add(argument, source="you")
+        print("  " + message)
+    elif action == "remove" and argument.isdecimal():
+        gone = notes.remove(int(argument))
+        print(f"  removed: {clean(gone)}" if gone else f"  there is no note {argument}")
+    elif action == "clear" and not argument:
+        print(f"  removed {notes.clear()} note(s)")
+    elif rest:
+        print("Use /memory, /memory add <note>, /memory remove <n> or /memory clear.")
+        return
+    session.messages[0] = {"role": "system", "content": session.system_prompt()}
+    items = notes.notes()
+    if not items:
+        print(paint("  Nothing is remembered yet. The agent saves short facts as it learns them; "
+                    "/memory add <note> adds one.", "dim"))
+    for number, note in enumerate(items, 1):
+        who = "you" if note.get("source") == "you" else "agent"
+        print(f"  {number}. {clean(tasklog.short(note['text'], max(20, width() - 22)))} "
+              + paint(f"({who}, {note.get('when', '')})", "dim"))
+
+
+def skills_command(session, rest):
+    """Skills: markdown instructions the agent loads when a task fits."""
+    action, _, argument = rest.partition(" ")
+    found = session.skills.find()
+    if action == "show" and argument:
+        text = session.skills.read(argument)
+        print(clean(text) if text is not None else f"  there is no skill '{argument.strip()}'")
+        return
+    if rest:
+        print("Use /skills or /skills show <name>.")
+        return
+    if not found:
+        print(paint("  No skills. Add a markdown file such as .poc-agent/skills/release.md in the project "
+                    "(or in ~/.poc-agent/skills/ for all projects). Its first line says when to use it.", "dim"))
+    for name, (source, path, about) in found.items():
+        print(f"  {name:<18} " + paint(f"{source:<9}", "dim") + clean(tasklog.short(about, max(20, width() - 32))))
 
 
 def jobs_command(session, rest):
@@ -489,6 +535,10 @@ def command(session, line):
         queue_command(session, rest)
     elif name == "/jobs":
         jobs_command(session, rest)
+    elif name == "/memory":
+        memory_command(session, rest)
+    elif name == "/skills":
+        skills_command(session, rest)
     elif name == "/clear":
         clear_screen(session)
     elif name == "/new":
@@ -865,7 +915,9 @@ def converse(args, root, model, client, link):
     ui = TerminalUI()
     session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()),
                                    ProjectSettings(PROJECTS_PATH, root.resolve()),
-                                   tasklog.TaskLog(TASKS_PATH / f"{project_key(root.resolve())}.jsonl"))
+                                   tasklog.TaskLog(TASKS_PATH / f"{project_key(root.resolve())}.jsonl"),
+                                   notes=memory.Memory(MEMORY_PATH, root.resolve()),
+                                   personal_skills=Path.home() / ".poc-agent" / "skills")
     session.context = args.context
     session.budget = int(args.context * 2.2)  # characters of history that fit beside a reply
     shared = session.project.values

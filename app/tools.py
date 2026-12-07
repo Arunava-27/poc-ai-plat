@@ -58,13 +58,13 @@ def is_git_dir(part):
 SPECS = [contracts.spec(c) for c in (
     contracts.ListFiles, contracts.ReadFile, contracts.Search, contracts.WriteFile, contracts.EditFile,
     contracts.RunCommand, contracts.StartBackground, contracts.ReadBackground, contracts.StopBackground,
-    contracts.FetchPage)]
+    contracts.FetchPage, contracts.Remember, contracts.UseSkill)]
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 READ_TOOLS = {"list_files", "read_file", "search"}
 
 # offered instead of the tools that change things while the agent is planning
-PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS | {"fetch_page"}] + [
+PLAN_SPECS = [s for s in SPECS if s["function"]["name"] in READ_TOOLS | {"fetch_page", "use_skill"}] + [
     contracts.spec(contracts.ProposePlan)]
 
 
