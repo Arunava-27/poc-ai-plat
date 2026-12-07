@@ -1830,6 +1830,44 @@ class MemoryAndSkillTests(Scripted):
         self.assertNotIn("remember", plan)  # planning changes nothing
         self.assertIn("use_skill", plan)
 
+    def new_skill(self, argument, answer, reply):
+        self.client.chat = lambda *a, **k: (reply, [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(cli, "choose", return_value=answer), \
+                mock.patch.object(cli, "ask", return_value="y"):
+            cli.skills_command(self.session, "new " + argument)
+        return out.getvalue()
+
+    def test_a_skill_is_written_by_the_model_and_saved_where_the_user_chooses(self):
+        shown = self.new_skill("deploy how we ship to staging", "p",
+                               "```\ndescription: ship a build to staging\n1. Run `make stage`.\n```")
+        saved = self.root / ".poc-agent" / "skills" / "deploy.md"
+        self.assertEqual(saved.read_text(), "description: ship a build to staging\n1. Run `make stage`.\n")
+        self.assertIn("Run `make stage`", shown)
+        self.assertIn("- deploy: ship a build to staging", self.system())  # offered at once
+        self.new_skill("mine", "u", "description: my way\nDo it.")
+        self.assertEqual(self.session.skills.find()["mine"][0], "personal")
+
+    def test_a_skill_the_user_declines_is_not_saved_and_the_model_is_given_the_conversation(self):
+        seen = []
+        self.client.chat = lambda messages, *a, **k: (seen.append(messages), ("description: x\ny", []))[1]
+        self.script(("Tests run with make check.", []))
+        self.session.send("how do I test?")
+        self.client.chat = lambda messages, *a, **k: (seen.append(messages), ("description: x\ny", []))[1]
+        with contextlib.redirect_stdout(io.StringIO()), mock.patch.object(cli, "choose", return_value="n"):
+            cli.skills_command(self.session, "new testing")
+        self.assertIn("make check", seen[-1][1]["content"])  # written from what was done
+        self.assertEqual(self.session.skills.find(), {})
+
+    def test_a_bad_name_or_an_empty_reply_saves_nothing(self):
+        out = self.new_skill("Bad_Name!", "p", "description: x")
+        self.assertIn("lower-case", out)
+        self.assertEqual(self.session.skills.find(), {})
+        self.new_skill("empty", "p", "")
+        self.assertEqual(self.session.skills.find(), {})
+        self.new_skill("plain", "p", "Just do the steps.")  # a missing description line is added
+        self.assertTrue(self.session.skills.read("plain").startswith("description: plain"))
+
     def test_skills_command_lists_and_shows(self):
         self.write_skill(self.home / "skills", "review", "description: review a change\nLook at the diff first.")
         out = io.StringIO()

@@ -21,7 +21,7 @@ from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore, project_key
 from .tools import bash_override, clip
-from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, queue_panel, read_prompt, style, width
+from .ui import SYM, TerminalUI, ask, choose, key_by_key, clean, format_diff, paint, queue_panel, read_prompt, style, width
 from .usage import bar, count, describe, read_log, since, totals
 
 KEYS = """
@@ -254,16 +254,52 @@ def memory_command(session, rest):
               + paint(f"({who}, {note.get('when', '')})", "dim"))
 
 
+def new_skill(session, argument):
+    """Have the model write a skill from a description and this conversation; the user decides where it goes."""
+    name, _, topic = argument.partition(" ")
+    name = name.lower().removesuffix(".md")
+    if not memory.NAME.match(name):
+        print("Use /skills new <name> [what it is for]. The name uses lower-case letters, digits, - and _.")
+        return
+    session.reload_project()
+    draft = session.draft_skill(name, topic.strip())
+    if draft is None:
+        return
+    print(paint(f"  Skill '{name}' as the model wrote it:", "bold"))
+    print("\n".join("    " + line for line in clean(draft).splitlines()))
+    options = [("p", f"Save in this project (.poc-agent/skills/{name}.md), shared with whoever has the project"),
+               ("u", f"Save for me, in every project (~/.poc-agent/skills/{name}.md)"),
+               ("n", "Do not save")]
+    answer = choose("Save this skill?", options)
+    where = {"p": "project", "u": "personal"}.get(answer)
+    if not where:
+        print("  not saved")
+        return
+    if session.skills.exists(where, name) and ask(f"  {name} already exists there. Replace it? [y/N]: ") not in ("y", "yes"):
+        print("  not saved")
+        return
+    try:
+        path = session.skills.write(where, name, draft)
+    except (OSError, ValueError) as e:
+        print(paint(f"  Not saved: {e}", "red"))
+        return
+    session.messages[0] = {"role": "system", "content": session.system_prompt()}
+    print(f"  saved {path}. The agent will offer it from now on; /skills show {name} prints it.")
+
+
 def skills_command(session, rest):
     """Skills: markdown instructions the agent loads when a task fits."""
     action, _, argument = rest.partition(" ")
     found = session.skills.find()
+    if action == "new":
+        new_skill(session, argument)
+        return
     if action == "show" and argument:
         text = session.skills.read(argument)
         print(clean(text) if text is not None else f"  there is no skill '{argument.strip()}'")
         return
     if rest:
-        print("Use /skills or /skills show <name>.")
+        print("Use /skills, /skills show <name> or /skills new <name> [what it is for].")
         return
     if not found:
         print(paint("  No skills. Add a markdown file such as .poc-agent/skills/release.md in the project "

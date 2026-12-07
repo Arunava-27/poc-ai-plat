@@ -37,6 +37,12 @@ SUMMARY_PROMPT = """Summarise this coding session so that work can continue with
 Include: what the user wants, which files were created or changed and how, decisions made,
 the current state, and anything that failed or is still open. Use short bullet points, at most 250 words."""
 
+SKILL_PROMPT = """Write a skill file: short instructions that a coding assistant loads when a task of one kind comes up.
+The first line must be `description:` followed by one sentence saying when to use the skill.
+Then give the steps or rules as a short list, concrete enough to follow without asking. Name the real commands and
+files that appear in the material. Use only what the material says; do not invent details.
+At most 30 lines. Reply with the file's text only, no explanation and no code fence."""
+
 SYSTEM_PROMPT = """You are a coding agent working inside the user's project folder.
 Use the tools to look at the code before you change it. All paths are relative to the project folder.
 Prefer edit_file for small changes and write_file for new files.
@@ -439,6 +445,37 @@ class Session:
         self.emit("info", text=f"Summarised the conversation ({before:,} to {self._size():,} characters).")
         self.save()
         return True
+
+    def draft_skill(self, name, topic=""):
+        """A skill written by the model from what the user said it is for and from this conversation.
+        Returns its text, or None (after saying why)."""
+        history = self.messages[1:]
+        material = []
+        if topic:
+            material.append(f"The skill is called '{name}'. What it is for: {topic}")
+        else:
+            material.append(f"The skill is called '{name}'. Base it on the work done in the conversation below.")
+        if history:
+            text = transcript(history)
+            if len(text) > self.budget // 2:
+                text = text[:self.budget // 8] + "\n[...]\n" + text[-self.budget * 3 // 8:]
+            material.append("The conversation so far:\n" + text)
+        self.ui.thinking(f"writing the skill {name}")
+        try:
+            draft, _ = self._chat([{"role": "system", "content": SKILL_PROMPT},
+                                   {"role": "user", "content": "\n\n".join(material)}], [], think=False)
+        except LLMError as e:
+            self.emit("error", text=f"Could not write the skill: {e}")
+            return None
+        finally:
+            self.ui.idle()
+        draft = memory.clean_draft(draft or "")
+        if not draft:
+            self.emit("error", text="Could not write the skill: the model returned nothing.")
+            return None
+        if "description:" not in draft.lower():
+            draft = f"description: {topic or name}\n" + draft
+        return tools.clip(draft, memory.SKILL_LIMIT)
 
     def _size(self):
         """Characters of conversation, not counting the system prompt."""

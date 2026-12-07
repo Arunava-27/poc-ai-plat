@@ -180,7 +180,7 @@ the agent.
 | `/queue [add\|remove\|clear\|run]` | Messages waiting for the agent (see below) |
 | `/jobs [output n\|stop n\|stop all]` | Commands the agent runs in the background (see below) |
 | `/memory [add\|remove\|clear]` | What the agent remembers about this project (see below) |
-| `/skills [show name]` | Instructions the agent loads when a task fits (see below) |
+| `/skills [show name\|new name ...]` | Instructions the agent loads when a task fits (see below) |
 | `/clear` | Clear the screen. The conversation and what the agent remembers are kept |
 | `/new` | Start a fresh conversation |
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
@@ -265,8 +265,11 @@ loads the whole file with `use_skill`.
   `~/.poc-agent/skills/`. A project skill replaces a personal one of the same name.
 - The one-line description is a `description:` line, or else the first line of the file. Names use lower-case
   letters, digits, `-` and `_`.
-- `/skills` lists them and `/skills show <name>` prints one. The agent can write a new one with its normal file
-  tools, so you approve it like any other edit.
+- `/skills` lists them and `/skills show <name>` prints one.
+- `/skills new <name> [what it is for]` has the model write one. It is written from your description and from the
+  work in the current conversation, so after a task that went well, `/skills new release` turns what was done into
+  steps. You see the text first and choose to save it in the project, for yourself in every project, or not at all.
+  The agent can also write a skill with its normal file tools, and you approve that like any other edit.
 - Skills are instructions from the project: treat a skills folder from someone else like an `AGENTS.md` file.
 
 ### Running commands

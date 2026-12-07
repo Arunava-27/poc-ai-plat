@@ -143,3 +143,26 @@ class Skills:
 
     def prompt(self):
         return "\n".join(f"- {name}: {about}" for name, (_, _, about) in self.find().items())
+
+    def exists(self, where, name):
+        return self.path(where, name).exists()
+
+    def path(self, where, name):
+        folder = dict(self.folders)[where]
+        return folder / f"{name}.md"
+
+    def write(self, where, name, text):
+        """Save a skill. Returns its path. Raises ValueError for a bad name, OSError if it cannot write."""
+        if not NAME.match(name):
+            raise ValueError("a skill name uses lower-case letters, digits, - and _, and starts with a letter or digit")
+        path = self.path(where, name)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text.strip() + "\n", encoding="utf-8")
+        return path
+
+
+def clean_draft(text):
+    """What the model wrote, without a code fence around it."""
+    text = text.strip()
+    match = re.match(r"^```[a-z]*\n(.*?)\n?```$", text, re.S)
+    return (match.group(1) if match else text).strip()
