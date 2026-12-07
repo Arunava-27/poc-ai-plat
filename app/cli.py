@@ -14,7 +14,8 @@ from pathlib import Path
 from . import editor, gitops, lifecycle, project, tasklog, tunnel
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
-from .llm import LLMClient, LLMError
+from . import providers
+from .llm import LLMError
 from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore, project_key
@@ -328,11 +329,16 @@ def model_command(session, choice):
         return
     client.model = choice
     session.measured = None
-    remember("model", choice)
+    remember(model_key(session.client), choice)
     if "model" in session.project.values:
         print(paint(f"The project file names {session.project.values['model']} for next time. "
                     f"To change that: /config set model {choice}", "yellow"))
     print(paint(f"Now using {choice}. The first reply is slower while it loads.", "green"))
+
+
+def model_key(client):
+    """Where the chosen model is remembered: a model of one provider means nothing to another."""
+    return "model" if client.kind == "openai" else f"model:{client.kind}"
 
 
 def remember(key, value):
@@ -763,7 +769,11 @@ def main(argv=None):
     p = argparse.ArgumentParser(prog="poc-agent", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("folder", nargs="?", default=".", help="project folder (default: current)")
-    p.add_argument("--model-url", default=os.environ.get("MODEL_URL", "http://127.0.0.1:11434/v1"))
+    p.add_argument("--provider", choices=sorted(providers.kinds()), default=os.environ.get("MODEL_PROVIDER", "openai"),
+                   help="openai (default): any OpenAI-compatible server such as Ollama; "
+                        "anthropic: the Anthropic API, with ANTHROPIC_API_KEY set")
+    p.add_argument("--model-url", default=os.environ.get("MODEL_URL"),
+                   help="the server's address (default: the provider's own, http://127.0.0.1:11434/v1 for Ollama)")
     p.add_argument("--tunnel", metavar="USER@ADDRESS",
                    help="the model machine; remembered, and connected to when you start")
     p.add_argument("--no-tunnel", action="store_true", help="never open an SSH tunnel")
@@ -783,10 +793,15 @@ def main(argv=None):
     if not root.is_dir():
         p.error(f"not a folder: {args.folder}")
     shared = project.ProjectConfig(root).values  # command line first, then the project, then your own
+    kind = providers.kinds()[args.provider]
+    key = "model" if kind.kind == "openai" else f"model:{kind.kind}"
     model = (args.model or os.environ.get("MODEL_NAME") or shared.get("model")
-             or read_json(CONFIG_PATH).get("model") or DEFAULT_MODEL)
-    client = LLMClient(args.model_url, model, os.environ.get("MODEL_API_KEY", ""), log_path=LOG_PATH)
-    link = None if args.no_tunnel else auto_tunnel(args.model_url, args.tunnel)
+             or read_json(CONFIG_PATH).get(key) or kind.default_model)
+    secret = os.environ.get("MODEL_API_KEY") or (os.environ.get("ANTHROPIC_API_KEY") if kind.needs_key else "")
+    client = providers.create(args.provider, args.model_url, model, secret or "", log_path=LOG_PATH)
+    if kind.needs_key and not secret:
+        p.error(f"the {kind.kind} provider needs an API key: set ANTHROPIC_API_KEY (or MODEL_API_KEY)")
+    link = None if args.no_tunnel or not kind.local else auto_tunnel(client.base_url, args.tunnel)
     try:
         converse(args, root, model, client, link)
     finally:

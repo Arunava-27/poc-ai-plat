@@ -580,6 +580,87 @@ class LifecycleTests(Scripted):
             self.assertEqual(self.session.limits(), lifecycle.DEFAULTS)
 
 
+class ProviderTests(Base):
+    def provider(self, key="sk-test"):
+        from app import providers
+        from tests import fake_claude
+        fake_claude.SEEN.clear()
+        server = serve(fake_claude.Handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)  # runs first
+        url = f"http://127.0.0.1:{server.server_address[1]}"
+        return providers.create("anthropic", url, "claude-fake", key), fake_claude.SEEN
+
+    def test_every_provider_implements_what_the_agent_uses(self):
+        from app import providers
+        for kind, cls in providers.kinds().items():
+            self.assertEqual(cls.kind, kind)
+            self.assertTrue(cls.about and cls.default_url and cls.default_model)
+            for method in ("chat", "list_models", "describe_models", "loaded_models"):
+                self.assertTrue(callable(getattr(cls, method)), (kind, method))
+        with self.assertRaises(ValueError):
+            providers.create("nope", "", "m")
+
+    def test_the_default_provider_is_the_openai_compatible_one(self):
+        from app import providers
+        client = providers.create("openai", "", "m")
+        self.assertIsInstance(client, LLMClient)
+        self.assertEqual(client.base_url, "http://127.0.0.1:11434/v1")
+
+    def test_messages_are_converted_to_the_anthropic_form(self):
+        from app.claude import convert_messages
+        system, converted = convert_messages([
+            {"role": "system", "content": "rules"}, {"role": "user", "content": "go"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "a", "type": "function", "function": {"name": "list_files", "arguments": "{}"}},
+                {"id": "b", "type": "function", "function": {"name": "read_file", "arguments": '{"path":"x"}'}}]},
+            {"role": "tool", "tool_call_id": "a", "content": "one"},
+            {"role": "tool", "tool_call_id": "b", "content": "two"},
+            {"role": "user", "content": "thanks"}])
+        self.assertEqual(system, "rules")
+        self.assertEqual([m["role"] for m in converted], ["user", "assistant", "user"])
+        self.assertEqual([b["type"] for b in converted[1]["content"]], ["tool_use", "tool_use"])
+        self.assertEqual(converted[1]["content"][1]["input"], {"path": "x"})
+        self.assertEqual([b["type"] for b in converted[2]["content"]], ["tool_result", "tool_result", "text"])
+
+    def test_a_reply_and_its_tool_call_come_back_in_the_agents_form(self):
+        client, seen = self.provider()
+        text, calls = client.chat([{"role": "system", "content": "s"}, {"role": "user", "content": "go"}],
+                                  tools.SPECS)
+        self.assertEqual(text, "hi")
+        self.assertEqual((calls[0]["id"], calls[0]["name"], json.loads(calls[0]["arguments"])),
+                         ("toolu_1", "list_files", {"path": "."}))
+        path, headers, body = seen[0]
+        self.assertEqual(path, "/v1/messages")
+        self.assertEqual(headers["x-api-key"], "sk-test")
+        self.assertEqual(body["system"], "s")
+        self.assertIn("input_schema", body["tools"][0])
+        self.assertEqual((client.history[-1]["prompt_tokens"], client.history[-1]["reply_tokens"]), (11, 5))
+
+    def test_a_streamed_reply_is_put_together(self):
+        client, _ = self.provider()
+        pieces = []
+        text, calls = client.chat([{"role": "user", "content": "go"}], tools.SPECS,
+                                  on_delta=lambda kind, part: pieces.append((kind, part)))
+        self.assertEqual((text, pieces), ("Looking", [("content", "Look"), ("content", "ing")]))
+        self.assertEqual((calls[0]["name"], json.loads(calls[0]["arguments"])), ("read_file", {"path": "a.py"}))
+        self.assertEqual(client.history[-1]["reply_tokens"], 9)
+
+    def test_models_are_listed_and_no_key_is_refused_before_any_request(self):
+        client, seen = self.provider()
+        self.assertEqual(client.list_models(), ["claude-fake"])
+        self.assertEqual(seen[0][1]["anthropic-version"], "2023-06-01")
+        keyless, seen = self.provider(key="")
+        with self.assertRaises(LLMError):
+            keyless.chat([{"role": "user", "content": "go"}], [])
+        self.assertEqual(seen, [])
+
+    def test_a_chosen_model_is_remembered_per_provider(self):
+        from app import providers
+        self.assertEqual(cli.model_key(providers.create("openai", "", "m")), "model")
+        self.assertEqual(cli.model_key(providers.create("anthropic", "", "m", "k")), "model:anthropic")
+
+
 class DisclosureTests(Scripted):
     def test_a_command_is_asked_about_with_the_folder_and_all_four_choices(self):
         self.script(self.command("echo hi"))

@@ -68,15 +68,19 @@ def width():
     return max(40, min(shutil.get_terminal_size().columns - 1, 240))
 
 
-def disclosure(folder):
+def disclosure(folder, remembering=True):
     """What the user must know before letting a command run. It is not sandboxed or undoable."""
     who = os.environ.get("USER") or os.environ.get("USERNAME") or "your user"
-    where = f" starting in {clean(folder)}" if folder else ""
-    return [f"Runs on this computer as {clean(who)}{where}, with all the access you have.",
-            "It can read, change or delete any file you can reach, use the network and install software.",
-            "/undo reverts only the agent's file edits, not what a command does. Read it before you approve.",
-            "Allowing for the session lasts until you quit. Allowing for the project is remembered for this "
-            "folder; /permissions lists and removes it."]
+    where = f" in {clean(folder)}" if folder else ""
+    lines = [f"Runs on this computer as {clean(who)}{where}, with all the access you have.",
+             "It can read, change or delete any file you can reach, use the network and install software.",
+             "/undo reverts the agent's file edits, not what a command does."]
+    if remembering:
+        lines.append("Session lasts until you quit. Project is remembered for this folder (/permissions).")
+    else:
+        lines.append("Only 'once' is offered: edits were applied without your review, so nothing can be "
+                     "remembered until you review them.")
+    return lines
 
 
 def box(lines, color="dim"):
@@ -500,11 +504,13 @@ class TerminalUI:
             print(box(lines, "yellow"))
             if request.get("unreviewed"):
                 web = "Asking because edits are being applied without your review."
-            for line in disclosure(request.get("folder", "")):
+            print()
+            for line in disclosure(request.get("folder", ""), bool(request.get("grants"))):
                 print(paint(line, "yellow" if line.startswith("Runs") else "dim"))
             for note in (request.get("note"), web):
                 if note:
-                    print(paint(note, "dim"))
+                    print(paint(note, "yellow"))
+            print()
             question, once = "Run it?", "Yes, run it once"
         options = [("y", once), *request.get("grants", []), ("n", "No")]
         answer = choose(question, options)

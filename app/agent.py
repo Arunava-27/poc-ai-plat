@@ -425,7 +425,8 @@ class Session:
         elif (self.auto_accept or self.unreviewed) and not requested:
             note = "The check command. Asking because edits were accepted without review."
         if note:
-            if not self._approve({"type": "command", "command": command, "input": "", "note": note}):
+            if not self._approve({"type": "command", "command": command, "input": "", "note": note,
+                                  "folder": str(self.ws.root)}):
                 step.decision, step.status = "rejected", "rejected"
                 self.emit("info", text="Check skipped.")
                 return None

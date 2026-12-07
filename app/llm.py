@@ -1,4 +1,7 @@
-"""Minimal client for any OpenAI-compatible chat endpoint (Ollama, llama.cpp, vLLM)."""
+"""Minimal client for any OpenAI-compatible chat endpoint (Ollama, llama.cpp, vLLM).
+
+It is one of the providers in providers.py; the agent only uses what the Provider class lists.
+"""
 import http.client
 import json
 import re
@@ -7,24 +10,33 @@ import urllib.error
 import urllib.request
 import uuid
 
+from .providers import Provider
+
 
 class LLMError(Exception):
     pass
 
 
-class LLMClient:
+class LLMClient(Provider):
+    kind = "openai"
+    default_url = "http://127.0.0.1:11434/v1"
+    default_model = "qwen3.5:4b"
+    about = "any OpenAI-compatible server: Ollama, llama.cpp, vLLM, LM Studio"
+
     def __init__(self, base_url, model, api_key="", timeout=600, log_path=None):
+        super().__init__(model, log_path)
         self.base_url = base_url.rstrip("/")
-        self.model = model
         self.api_key = api_key
         self.timeout = timeout
-        self.log_path = log_path
-        self.history = []  # one record per chat request, newest last
 
-    def _open(self, path, payload=None, timeout=None, base=None):
+    def _headers(self):
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = "Bearer " + self.api_key
+        return headers
+
+    def _open(self, path, payload=None, timeout=None, base=None):
+        headers = self._headers()
         data = json.dumps(payload).encode() if payload is not None else None
         req = urllib.request.Request((base or self.base_url) + path, data=data, headers=headers)
         try:
@@ -127,9 +139,7 @@ class LLMClient:
         return text, calls
 
     def _complete(self, payload, names, on_delta=None):
-        began = time.monotonic()
-        record = {"time": time.strftime("%Y-%m-%d %H:%M:%S"), "model": self.model, "status": "error"}
-        try:
+        def work(record):
             if on_delta:
                 data = self._stream(payload, on_delta, record)
             else:
@@ -140,31 +150,8 @@ class LLMClient:
                 raise LLMError(f"Unexpected response from model server: {str(data)[:300]}") from e
             text, calls = normalise(msg, names)
             usage = data.get("usage") or {}
-            record.update(status="ok" if text or calls else "empty",
-                          prompt_tokens=usage.get("prompt_tokens", 0),
-                          reply_tokens=usage.get("completion_tokens", 0),
-                          tools=[c["name"] for c in calls])
-            return text, calls
-        except Exception as e:
-            record["error"] = str(e)
-            raise
-        except KeyboardInterrupt:
-            record["status"] = "stopped"
-            raise
-        finally:
-            record["seconds"] = round(time.monotonic() - began, 1)
-            self._log(record)
-
-    def _log(self, record):
-        """Remember a request. Prompts and file contents are deliberately not logged."""
-        self.history.append(record)
-        if self.log_path:
-            try:
-                self.log_path.parent.mkdir(parents=True, exist_ok=True)
-                with open(self.log_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record) + "\n")
-            except OSError:
-                pass  # logging must never break a session
+            return text, calls, usage.get("prompt_tokens", 0), usage.get("completion_tokens", 0)
+        return self.recorded(work)
 
 
 def add_call_part(calls, slots, part):

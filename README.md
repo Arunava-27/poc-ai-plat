@@ -124,7 +124,8 @@ You can also pass the folder: `poc-agent path/to/project`.
 | Option | Meaning |
 | --- | --- |
 | `--tunnel USER@ADDRESS`, `--no-tunnel` | Model machine to connect to; never open a tunnel |
-| `--model-url` / `MODEL_URL` | Any OpenAI-compatible endpoint (default `http://127.0.0.1:11434/v1`) |
+| `--provider` / `MODEL_PROVIDER` | `openai` (default): any OpenAI-compatible server. `anthropic`: the Anthropic API |
+| `--model-url` / `MODEL_URL` | The server's address (default for `openai`: `http://127.0.0.1:11434/v1`) |
 | `--model` / `MODEL_NAME` | Model on that server (default: the one chosen with `/model`, else `qwen3.5:4b`) |
 | `MODEL_API_KEY` | Sent as a bearer token, if your server needs one |
 | `--auto-accept` | Accept edits without asking |
@@ -186,6 +187,28 @@ the agent.
 | `/exit` | Quit |
 
 The agent never commits on its own.
+
+### Model providers
+
+The agent talks to a model only through the `Provider` class in `app/providers.py`: send the
+conversation and tools, get text and tool calls back, and list the models. Two are included:
+
+| Provider | Use | Needs |
+| --- | --- | --- |
+| `openai` (default) | Ollama, llama.cpp, vLLM, LM Studio, or any OpenAI-compatible server | `--model-url` if not local |
+| `anthropic` | The Anthropic Messages API | `ANTHROPIC_API_KEY` in the environment |
+
+```bash
+ANTHROPIC_API_KEY=... ./poc-agent . --provider anthropic --model claude-sonnet-5-5
+```
+
+The key is read from the environment only and is never saved. A hosted provider is not tunnelled
+to, and the model you pick with `/model` is remembered separately for each provider. Everything
+else works the same: permissions, limits, the task log and plan mode. The hosted API sends your
+prompts, files the agent read and command output to that service, unlike a model on your own
+machine. To add another backend, subclass `Provider`, set `kind`, and list it in `kinds()`.
+Thinking text is shown only by providers that stream it; the Anthropic provider does not ask for it.
+`poc-bench` still measures the `openai` provider only.
 
 ### Running commands
 
