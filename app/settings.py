@@ -27,11 +27,6 @@ class ProjectSettings:
         data = read_json(self.path) if self.path else {}
         check = data.get("check")
         self.check = check if isinstance(check, str) else ""
-        box = data.get("sandbox")
-        box = box if isinstance(box, dict) else {}
-        self.sandbox_on = box.get("on") is True
-        image = box.get("image")
-        self.sandbox_image = image if isinstance(image, str) else ""
         trusted = data.get("trusted")
         self.trusted = trusted if isinstance(trusted, str) else ""  # approved check from the project file
         rules = data.get("rules")
@@ -47,8 +42,7 @@ class ProjectSettings:
     def save(self):
         if self.path:
             write_json(self.path, {"check": self.check, "allowed": self.allowed, "trusted": self.trusted,
-                                   "rules": self.rules,
-                                   "sandbox": {"on": self.sandbox_on, "image": self.sandbox_image}})
+                                   "rules": self.rules})
 
     def is_allowed(self, command, typed):
         """Only the very same command with the very same keyboard input counts."""

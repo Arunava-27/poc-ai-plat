@@ -20,7 +20,6 @@ KEYS = {
     "web": ("may the agent ask to read web pages: true or false", "false"),
     "skip": ("extra folder names to leave out of listings and search", "target out"),
     "limits": ("lower the task limits here: requests, minutes, tokens", "minutes=10"),
-    "sandbox": ("true: commands must run in the sandbox here", "true"),
     "deny": ("what the agent may never do here (/permissions share)", ""),
 }
 DENY_KINDS = ("run", "edit", "read", "web")
@@ -38,7 +37,7 @@ def problem_with(key, value):
     if key == "autocompact":
         good = type(value) is int and (value == 0 or 30 <= value <= 90)
         return None if good else "must be 0 or a number from 30 to 90"
-    if key == "web" or key == "sandbox":
+    if key == "web":
         return None if isinstance(value, bool) else "must be true or false"
     if key == "skip":
         good = isinstance(value, list) and all(
@@ -59,7 +58,7 @@ def problem_with(key, value):
 def parse(key, text):
     """A value typed after /config set."""
     text = text.strip()
-    if key == "web" or key == "sandbox":
+    if key == "web":
         return {"true": True, "on": True, "false": False, "off": False}.get(text.lower(), text)
     if key == "autocompact":
         if text.lower() == "off":

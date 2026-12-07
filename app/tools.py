@@ -72,7 +72,6 @@ class Workspace:
         self.root = Path(root).resolve()
         self.skip = SKIP_DIRS
         self.denies = lambda kind, path: None  # the rule forbidding "read" or "edit" of a path
-        self.sandbox = lambda: None  # the Sandbox that commands must run in, or None
 
     def resolve(self, path):
         full = (self.root / (path or ".")).resolve()
@@ -192,9 +191,6 @@ class Workspace:
         full.write_bytes(after.encode("utf-8"))
 
     def run_command(self, command, timeout=120, input=""):
-        box = self.sandbox()
-        if box:
-            return box.run(self.root, command, timeout, input)
         bash = bash_override()
         if os.name == "nt" and not bash and "\n" in command.strip():
             # cmd.exe silently runs only the first line and can still report success

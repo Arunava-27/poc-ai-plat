@@ -6,7 +6,6 @@ import time
 import urllib.parse
 
 from . import contracts, lifecycle, project, tasklog, tools, web
-from .sandbox import Sandbox
 from .lifecycle import State
 from .llm import LLMError
 from .permissions import Permissions, families, no_grants, runs_any_code
@@ -70,7 +69,6 @@ class Session:
         self.life = lifecycle.Outside()  # replaced while a task is running
         self.project = project.ProjectConfig(self.ws.root)
         self.ws.denies = lambda kind, path: self.permissions.denies_path(kind, path)
-        self.ws.sandbox = self.sandbox
         self.unreviewed = False  # an edit was applied during this turn without the user seeing it first
         self.budget = HISTORY_BUDGET
         self.context = CONTEXT
@@ -106,17 +104,6 @@ class Session:
         if self.project.values.get("web", True):
             return offered
         return [s for s in offered if s["function"]["name"] != "fetch_page"]
-
-    def sandbox(self):
-        """Where commands must run, or None for directly on this computer. The project file can
-        require the sandbox, but only the user chooses the image or goes without."""
-        if self.settings.sandbox_on or self.project.values.get("sandbox") is True:
-            return Sandbox(self.settings.sandbox_image)
-        return None
-
-    def sandbox_image(self):
-        box = self.sandbox()
-        return None if box is None else box.image or "no image chosen"
 
     def limits(self):
         return lifecycle.effective(self.own_limits, self.project.values.get("limits", {}))
@@ -158,11 +145,6 @@ class Session:
         windows = platform.system() == "Windows"
         shell = "bash" if tools.bash_override() else "cmd.exe" if windows else "/bin/sh"
         system = f"{SYSTEM_PROMPT}\nThe computer runs {platform.system()}; run_command uses {shell}."
-        if self.sandbox():
-            shell = "sandbox"
-            system = (f"{SYSTEM_PROMPT}\nrun_command runs in a Linux container (image "
-                      f"{self.sandbox_image()}) using sh. It sees only the project folder, has no network, "
-                      "and .git is read-only there, so nothing can be installed or downloaded.")
         if shell == "cmd.exe":
             system += " Use Windows commands only: there is no printf, true, ls, cat or grep."
         elif shell == "bash" and windows:
@@ -430,7 +412,7 @@ class Session:
     def _check(self, requested, step):
         self.life.check_time()
         command, source = self.check()
-        step.target, step.sandbox = command, self.sandbox_image() or ""
+        step.target = command
         rule = self.permissions.denies_command(command)
         if rule:
             step.decision, step.status, step.detail = "denied by rule", "denied", rule
@@ -443,8 +425,7 @@ class Session:
         elif (self.auto_accept or self.unreviewed) and not requested:
             note = "The check command. Asking because edits were accepted without review."
         if note:
-            if not self._approve({"type": "command", "command": command, "input": "", "note": note,
-                                  "sandbox": self.sandbox_image()}):
+            if not self._approve({"type": "command", "command": command, "input": "", "note": note}):
                 step.decision, step.status = "rejected", "rejected"
                 self.emit("info", text="Check skipped.")
                 return None
@@ -621,7 +602,7 @@ class Session:
                 return f"Saved {path}."
             if isinstance(request, contracts.RunCommand):
                 command, typed = request.command, request.input
-                step.target, step.sandbox = command, self.sandbox_image() or ""
+                step.target = command
                 key = ("command", command.strip(), typed.strip())
                 refusal = self._blocked(name, command, key, step)
                 if refusal:
@@ -638,7 +619,7 @@ class Session:
                     self.emit("info", text="Allowed by your permissions, so it runs without asking.")
                 else:
                     asking = {"type": "command", "command": command, "input": typed, "web": self.web_read,
-                              "sandbox": self.sandbox_image(),
+                              "folder": str(self.ws.root),
                               "unreviewed": not trusting and not self.web_read}
                     if not self._permit(asking, self._command_grants(command, typed) if trusting else [], step):
                         self.rejected.add(key)
