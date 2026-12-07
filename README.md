@@ -434,23 +434,34 @@ calls, `invalid` calls (they broke a tool's contract), `errors`, `repeats` (bloc
 call was sent again) and `commands` (times it asked to run something). For your own work,
 `/tasks stats` gives the same for each model, plus how often you answered, refused or stopped it.
 
-Measured on the RTX 3050 8 GB with a 16k context, before the JavaScript tasks were added, so on the
-Python, plain-file and Java tasks only. Times are for one pass through those eight tasks:
-the average of three passes with thinking off, and a single pass with it on.
+Measured on the RTX 3050 8 GB with a 16k context. Times are for one pass through the twelve tasks:
+the average of three passes with thinking off, and a single pass with it on. Each task is limited to
+4 minutes.
 
 | Model | Passed, thinking off | Time | Passed, thinking on | Time | On GPU |
 | --- | --- | --- | --- | --- | --- |
-| `qwen3.5:4b` | 23/24 | 49 s | 8/8 | 95 s | 100% |
-| `qwen3.5:9b` (default) | 23/24 | 150 s | 8/8 | 250 s | 84% |
-| `mimo-v2.6:9b` | 23/24 | 151 s | 8/8 | 148 s | 86% |
+| `qwen3.5:4b` | 35/36 | 111 s | 11/12 | 244 s | 100% |
+| `mimo-v2.6:9b` | 33/36 | 229 s | 11/12 | 378 s | 88-100% |
+| `qwen3.5:9b` (default) | 33/36 | 361 s | 10/12 | 490 s | 88% |
 
-With thinking off, over 24 runs: `qwen3.5:9b` made 74 tool calls with none invalid or repeated;
-`qwen3.5:4b` made 85, with 10 repeats; `mimo-v2.6:9b` made 161, with 6 invalid, 21 repeats and 40
-requests to run a command. Repeats mostly follow the benchmark refusing commands, so a model that
-likes to run its work scores worse here than it might with you.
+With thinking off, over 36 runs:
 
-Times include loading each model. The tasks are small and every model passes nearly all of them, so
-this separates them on speed and behaviour more than on coding ability.
+| Model | Tool calls | Invalid | Errors | Repeats | Asked to run a command |
+| --- | --- | --- | --- | --- | --- |
+| `qwen3.5:4b` | 152 | 0 | 2 | 10 | 8 |
+| `mimo-v2.6:9b` | 310 | 11 | 20 | 67 | 74 |
+| `qwen3.5:9b` | 117 | 0 | 0 | 0 | 3 |
+
+- Most failures were one task, `js: fix a bug`. With thinking off, `qwen3.5:9b` and `mimo-v2.6:9b`
+  failed it all three times and `qwen3.5:4b` once; all three failed it with thinking on. It is not
+  impossible for them: a later run of each Qwen model passed.
+- `qwen3.5:9b` sometimes wrote for minutes on that task until the time limit stopped it, which
+  accounts for much of its total time.
+- Repeats mostly follow the benchmark refusing commands, so a model that likes to run its work
+  scores worse here than it might with you.
+
+Times include loading each model. The tasks are small and nearly all pass, so treat small
+differences in passes as chance.
 
 ## Monitoring
 
