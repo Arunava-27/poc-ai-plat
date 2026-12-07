@@ -132,10 +132,37 @@ You can also pass the folder: `poc-agent path/to/project`.
 | `-c` / `--continue` | Continue the latest session for the folder |
 | `--think on\|hidden\|off` | Show the model's thinking (default), hide it, or turn it off |
 | `--context` | Context window set on the model server (default 16384) |
+| `--gui`, `--gui-port N`, `--no-open` | Use a window in your browser instead of the terminal (see below) |
 
 ## Using it
 
 Type a request in the input box.
+
+### A window in your browser
+
+```bash
+poc-agent --gui              # opens your browser; --no-open prints the address only
+```
+
+The same agent, in a page instead of the terminal: the conversation streams in as it happens, edits are shown as
+coloured diffs with buttons to approve them, commands show the same full disclosure and the same four choices
+(once, session, project, no), and plans are reviewed with Start, Change and Cancel. A side panel has the queue, the
+files the agent changed (with Show diff, Undo and Commit), background jobs, memory and skills. The box at the
+bottom takes messages and every `/command` (type `/` for the list). Press Stop, or Esc, to stop a task.
+It uses only Python's standard library and works on Windows and Linux.
+
+- It listens on `127.0.0.1` only, so only this computer can reach it. The address printed at the start carries a
+  random token, and every request must present it. **Keep the address private**: whoever has it can run what the
+  agent can run. The server also refuses requests for any other host name, which stops a web page elsewhere from
+  reaching it.
+- While the agent works, messages you send are queued, as in the terminal. Commands that only show something
+  (`/queue`, `/jobs`, `/usage`, `/memory`, `/skills`, `/status`, `/diff`, `/log`, `/help`) also run at once; the
+  others wait until the task ends.
+- You can reload the page, or open it twice: the conversation is replayed from the server. It is kept until you quit
+  and holds the last 4000 events.
+- To use it from another computer, tunnel the port yourself (`ssh -L 8765:127.0.0.1:8765 you@that-computer`) rather
+  than opening it to the network.
+- `/exit` has no meaning in the page. Stop the server with Ctrl+C in the terminal.
 
 ### The input box
 

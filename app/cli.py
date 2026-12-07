@@ -902,6 +902,9 @@ def main(argv=None):
     p.add_argument("--think", choices=("on", "hidden", "off"),
                    help="show the model's thinking (default), hide it, or turn it off")
     p.add_argument("--context", type=int, default=16384, help="context window set on the model server")
+    p.add_argument("--gui", action="store_true", help="use a window in your browser instead of the terminal")
+    p.add_argument("--gui-port", type=int, default=8765, help="port for --gui (0 picks a free one)")
+    p.add_argument("--no-open", action="store_true", help="with --gui, do not open the browser by itself")
     args = p.parse_args(argv)
     sys.stdout.reconfigure(errors="replace")
     if os.name == "nt":
@@ -921,7 +924,11 @@ def main(argv=None):
         p.error(f"the {kind.kind} provider needs an API key: set ANTHROPIC_API_KEY (or MODEL_API_KEY)")
     link = None if args.no_tunnel or not kind.local else auto_tunnel(client.base_url, args.tunnel)
     try:
-        converse(args, root, model, client, link)
+        if args.gui:
+            from . import gui  # not loaded for the terminal
+            gui.serve(args, root, client, link)
+        else:
+            converse(args, root, model, client, link)
     finally:
         if link:
             link.close()
@@ -946,9 +953,8 @@ def clear_screen(session):
     show_banner(session, not check_model(session.client))
 
 
-def converse(args, root, model, client, link):
-    """Set up the session and handle input until the user leaves."""
-    ui = TerminalUI()
+def build_session(args, root, client, ui):
+    """A session with the user's saved settings applied. ui is the terminal or the browser."""
     session = ui.session = Session(root, client, ui, SessionStore(SESSIONS_PATH, root.resolve()),
                                    ProjectSettings(PROJECTS_PATH, root.resolve()),
                                    tasklog.TaskLog(TASKS_PATH / f"{project_key(root.resolve())}.jsonl"),
@@ -964,7 +970,13 @@ def converse(args, root, model, client, link):
         session.autocompact = saved
     session.mode = "auto" if args.auto_accept else shared.get("mode", "ask")
     session.think = args.think or shared.get("think", "on")
+    return session
 
+
+def converse(args, root, model, client, link):
+    """Set up the session and handle input until the user leaves."""
+    session = build_session(args, root, client, TerminalUI())
+    ui = session.ui
     problem = check_model(client)
     try:
         repo = gitops.is_repo(session.ws.root)

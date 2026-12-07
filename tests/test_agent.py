@@ -16,7 +16,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import (bench, cli, complete, contracts, editor, gitops, jobs, keys, lifecycle, memory, monitor, project,
+from app import (bench, cli, complete, contracts, editor, gitops, gui, jobs, keys, lifecycle, memory, monitor, project,
                  tasklog, tools, tunnel, typeahead, ui, usage, web)
 from app.agent import Session, numbered_lines, plan_steps
 from app.permissions import Permissions, families, runs_any_code
@@ -1876,6 +1876,179 @@ class MemoryAndSkillTests(Scripted):
             cli.skills_command(self.session, "show review")
         self.assertIn("review a change", out.getvalue())
         self.assertIn("Look at the diff first.", out.getvalue())
+
+
+class GuiTests(Scripted):
+    TOKEN = "test-token"
+
+    def setUp(self):
+        super().setUp()
+        self.home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.session = Session(self.root, self.client, gui.WebUI(), notes=memory.Memory(self.home / "m", self.root),
+                               personal_skills=self.home / "s")
+        self.session.ui.session = self.session
+        self.server, self.app = gui.make_server(self.session, self.client, port=0, token=self.TOKEN)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.stop_server)
+
+    def stop_server(self):
+        self.app.stop()
+        self.server.shutdown()
+        self.server.server_close()
+        self.app.close()
+
+    def call(self, path, body=None, token=None, host=None, kind="application/json"):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        headers = {"X-Token": self.TOKEN if token is None else token, "Content-Type": kind}
+        if host:
+            headers["Host"] = host
+        conn.request("POST" if body is not None else "GET", path, json.dumps(body) if body is not None else None, headers)
+        response = conn.getresponse()
+        data = response.read().decode()
+        conn.close()
+        return response.status, data
+
+    def post(self, path, body):
+        status, data = self.call(path, body)
+        self.assertEqual(status, 200, data)
+        return json.loads(data)
+
+    def events(self):
+        return list(self.session.ui.hub.events)
+
+    def wait(self, check, what="the condition"):
+        end = time.monotonic() + 10
+        while time.monotonic() < end:
+            found = check()
+            if found:
+                return found
+            time.sleep(0.02)
+        self.fail(f"timed out waiting for {what}: {[e['type'] for e in self.events()][-8:]}")
+
+    def question(self):
+        return self.wait(lambda: self.session.ui.hub.pending, "a question")
+
+    def idle(self, count=1):
+        self.wait(lambda: sum(e["type"] == "idle" for e in self.events()) >= count and not self.app.busy, "the task to end")
+
+    def test_every_request_needs_the_token_and_the_right_host(self):
+        self.assertEqual(self.call("/api/state", token="wrong")[0], 403)
+        self.assertEqual(self.call("/api/state", host="evil.example:80")[0], 403)
+        self.assertEqual(self.call("/api/state")[0], 200)
+        self.assertEqual(self.call("/api/send", {"text": "hi"}, token="wrong")[0], 403)
+        self.assertEqual(self.call("/api/send", {"text": "hi"}, kind="text/plain")[0], 403)
+        self.assertEqual(self.call("/?t=" + self.TOKEN, token="")[0], 200)
+        status, page = self.call("/?t=" + self.TOKEN, token="")
+        self.assertIn(self.TOKEN, page)
+        self.assertNotIn("__TOKEN__", page)
+        self.assertEqual(self.call("/", token="")[0], 403)
+        self.assertEqual(self.session.messages[1:], [])  # nothing reached the agent
+
+    def test_a_message_runs_and_the_reply_is_shown(self):
+        self.script(("Hello there.", []))
+        self.assertEqual(self.post("/api/send", {"text": "hi"})["result"], "started")
+        self.idle()
+        events = self.events()
+        self.assertEqual([e["text"] for e in events if e["type"] == "user"], ["hi"])
+        self.assertIn("Hello there.", [e.get("text") for e in events if e.get("kind") == "assistant"])
+
+    def test_an_edit_waits_for_the_page_and_is_applied_or_not(self):
+        self.script(tool("write_file", path="a.txt", content="one\n"), ("done", []))
+        self.post("/api/send", {"text": "make a.txt"})
+        asked = self.question()
+        self.assertEqual((asked["kind"], asked["request"], asked["path"]), ("approve", "edit", "a.txt"))
+        self.assertIn("+one", asked["diff"])
+        self.assertFalse((self.root / "a.txt").exists())  # nothing happens before the answer
+        self.assertFalse(self.post("/api/answer", {"qid": asked["qid"] + 5, "answer": "y"})["ok"])
+        self.assertTrue(self.post("/api/answer", {"qid": asked["qid"], "answer": "y"})["ok"])
+        self.idle()
+        self.assertEqual((self.root / "a.txt").read_text(), "one\n")
+        self.script(tool("write_file", path="b.txt", content="two\n"), ("ok", []))
+        self.post("/api/send", {"text": "make b.txt"})
+        self.post("/api/answer", {"qid": self.question()["qid"], "answer": "n"})
+        self.idle(2)
+        self.assertFalse((self.root / "b.txt").exists())
+
+    def test_a_command_shows_the_disclosure_and_the_choices(self):
+        self.script(self.command("echo hi"), ("done", []))
+        self.post("/api/send", {"text": "run it"})
+        asked = self.question()
+        self.assertEqual(asked["request"], "command")
+        self.assertEqual(asked["command"], "echo hi")
+        self.assertTrue(any("all the access you have" in line for line in asked["disclosure"]))
+        self.assertEqual([o[0] for o in asked["options"]][0], "y")
+        self.assertEqual(asked["options"][-1], ["n", "No"])
+        self.assertGreater(len(asked["options"]), 2)  # session and project choices are offered
+        self.post("/api/answer", {"qid": asked["qid"], "answer": "n"})
+        self.idle()
+
+    def test_stop_ends_a_task_that_is_waiting_for_an_answer(self):
+        self.script(tool("write_file", path="a.txt", content="x"), ("never", []))
+        self.post("/api/send", {"text": "go"})
+        self.question()
+        self.assertTrue(self.post("/api/stop", {})["ok"])
+        self.idle()
+        self.assertFalse((self.root / "a.txt").exists())
+        self.assertEqual(self.session.last_outcome, "stopped")
+        self.assertFalse(self.post("/api/stop", {})["ok"])  # nothing left to stop
+
+    def test_messages_sent_while_busy_are_queued_and_run_afterwards(self):
+        self.script(tool("write_file", path="a.txt", content="x"), ("first done", []), ("second done", []))
+        self.post("/api/send", {"text": "first"})
+        asked = self.question()
+        self.assertEqual(self.post("/api/send", {"text": "second"})["result"], "queued")
+        self.assertEqual(self.session.queue.items, ["second"])
+        self.assertIn("working", self.post("/api/send", {"text": "/new"})["result"])
+        self.post("/api/answer", {"qid": asked["qid"], "answer": "y"})
+        self.wait(lambda: sum(e["type"] == "user" for e in self.events()) >= 2 and not self.app.busy, "the queue to run")
+        self.assertEqual([e["text"] for e in self.events() if e["type"] == "user"], ["first", "second"])
+        self.assertEqual(self.session.queue.items, [])
+
+    def test_commands_print_into_the_page_and_questions_become_cards(self):
+        self.assertEqual(self.post("/api/send", {"text": "/memory add Use tabs"})["result"], "started")
+        self.idle()
+        self.assertTrue(any(e["type"] == "output" and "Use tabs" in e["text"] for e in self.events()))
+        self.client.chat = lambda *a, **k: ("description: ship it\n1. Run make.", [])
+        self.post("/api/send", {"text": "/skills new ship how we ship"})
+        asked = self.question()
+        self.assertEqual(asked["kind"], "choose")
+        self.assertEqual(asked["options"][0][0], "p")
+        self.post("/api/answer", {"qid": asked["qid"], "answer": "p"})
+        self.idle(2)
+        self.assertTrue((self.root / ".poc-agent" / "skills" / "ship.md").exists())
+
+    def test_the_plan_is_reviewed_in_the_page(self):
+        self.session.plan_mode = True
+        self.script(tool("propose_plan", steps=["look", "change"]))
+        self.post("/api/send", {"text": "do it"})
+        asked = self.question()
+        self.assertEqual((asked["kind"], asked["steps"]), ("plan", ["look", "change"]))
+        self.post("/api/answer", {"qid": asked["qid"], "answer": False})
+        self.idle()
+        self.assertTrue(any(e.get("text", "").startswith("Plan cancelled") for e in self.events()))
+
+    def test_state_and_events_stream(self):
+        status, data = self.call("/api/state")
+        state = json.loads(data)
+        self.assertEqual((state["mode"], state["busy"], state["queue"]), ("ask", False, []))
+        self.assertIn("/memory", [c["name"] for c in state["commands"]])
+        self.post("/api/mode", {"mode": "plan"})
+        self.assertEqual(self.session.mode, "plan")
+        self.assertEqual(self.call("/api/mode", {"mode": "root"})[0], 404)
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.script(("hello", []))
+        self.post("/api/send", {"text": "hi"})
+        self.idle()
+        conn.request("GET", f"/events?t={self.TOKEN}&after=0")
+        response = conn.getresponse()
+        self.assertEqual(response.getheader("Content-Type"), "text/event-stream")
+        first = response.fp.readline() + response.fp.readline()
+        conn.close()
+        self.assertIn(b"id: 1", first)
 
 
 if __name__ == "__main__":
