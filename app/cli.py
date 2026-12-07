@@ -3,6 +3,7 @@
     poc-agent [folder] --model-url http://127.0.0.1:11434/v1 --model qwen3.5:4b
 """
 import argparse
+import contextlib
 import json
 import os
 import sys
@@ -11,7 +12,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
-from . import editor, gitops, lifecycle, project, tasklog, tunnel
+from . import editor, gitops, lifecycle, project, tasklog, tools, tunnel, typeahead
 from .agent import AUTOCOMPACT, MODES, Session
 from .complete import COMMANDS, Completer
 from . import providers
@@ -20,7 +21,7 @@ from .monitor import gpu_share
 from .settings import ProjectSettings, read_json, write_json
 from .store import SessionStore, project_key
 from .tools import bash_override, clip
-from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, read_prompt, width
+from .ui import SYM, TerminalUI, ask, key_by_key, clean, format_diff, paint, read_prompt, style, width
 from .usage import bar, count, describe, read_log, since, totals
 
 KEYS = """
@@ -195,6 +196,63 @@ def config_command(session, rest):
     session.reload_project()
     for problem in config.problems:
         print(paint("  " + clean(problem), "yellow"))
+
+
+def queue_command(session, rest):
+    """Messages typed while the agent works, and sent one after another when it has finished."""
+    queue = session.queue
+    action, _, argument = rest.partition(" ")
+    argument = argument.strip()
+    if action == "add" and argument:
+        print(f"  queued ({queue.add(argument)} waiting)")
+    elif action == "clear" and not argument:
+        print(f"  cleared {queue.clear()} queued message(s)")
+    elif action == "remove" and argument.isdecimal():
+        removed = queue.remove(int(argument))
+        print(f"  removed: {clean(removed)}" if removed else f"  there is no message {argument}")
+    elif action == "run" and not argument:
+        queue.held = False
+        print(f"  running {len(queue)} queued message(s)" if len(queue) else "  the queue is empty")
+        return
+    elif rest:
+        print("Use /queue, /queue add <message>, /queue remove <n>, /queue clear or /queue run.")
+        return
+    if not len(queue):
+        print(paint("  Nothing is queued. While the agent works, type a message and press Enter to queue it.", "dim"))
+        return
+    for number, text in enumerate(queue.items, 1):
+        print(f"  {number}. {clean(tasklog.short(text, max(20, width() - 8)))}")
+    if queue.held:
+        print(paint("  Paused: the last task did not finish. /queue run continues, /queue clear drops them.", "yellow"))
+
+
+def jobs_command(session, rest):
+    """Commands the agent started in the background."""
+    jobs = session.jobs
+    action, _, argument = rest.partition(" ")
+    argument = argument.strip()
+    try:
+        if action == "stop" and (argument.isdecimal() or argument == "all"):
+            for job in (jobs.jobs if argument == "all" else [jobs.get(int(argument))]):
+                job.kill()
+                print(f"  job {job.number} {job.status()}")
+            return
+        if action in ("output", "show") and argument.isdecimal():
+            job = jobs.get(int(argument))
+            print(paint(f"  job {job.number}: {clean(job.command)}  ({job.status()})", "dim"))
+            print(clean(job.tail(60)))
+            return
+    except tools.ToolError as e:
+        print(paint(f"  {e}", "red"))
+        return
+    if rest:
+        print("Use /jobs, /jobs output <n>, /jobs stop <n> or /jobs stop all.")
+        return
+    if not jobs.jobs:
+        print(paint("  No background jobs. The agent can start one for a server or a slow command.", "dim"))
+    for job in jobs.jobs:
+        color = "green" if job.running else "dim"
+        print(f"  {job.number}. " + paint(f"{job.status():<24}", color) + " " + clean(tasklog.short(job.command, max(20, width() - 36))))
 
 
 def limits_command(session, rest):
@@ -427,6 +485,10 @@ def command(session, line):
     elif name == "/think" and rest in ("on", "hidden", "off"):
         session.think = rest
         print("Thinking is " + rest)
+    elif name == "/queue":
+        queue_command(session, rest)
+    elif name == "/jobs":
+        jobs_command(session, rest)
     elif name == "/clear":
         clear_screen(session)
     elif name == "/new":
@@ -662,13 +724,16 @@ class Prompt:
     def _next_thinking(self):
         self.session.think = THINKING[(THINKING.index(self.session.think) + 1) % len(THINKING)]
 
-    def read(self):
+    def read(self, prefill=""):
         if not self.boxed:
             return read_prompt()
         self.cache.clear()
         self.completer.forget()
         box = editor.Editor(self.completer, self.history, lambda: status_line(self.session),
                             {"shift-tab": self.session.next_mode, "ctrl-t": self._next_thinking})
+        if prefill:
+            box.text, box.cursor = prefill, len(prefill)
+            box.refresh()
         try:
             line = editor.read(box)
         except OSError as e:
@@ -844,35 +909,76 @@ def converse(args, root, model, client, link):
         print(paint(f"Error: {e}", "red"))
 
     prompt = Prompt(session)
-    while True:
-        try:
-            line = prompt.read()
-        except EOFError:
-            print()
-            return
-        except KeyboardInterrupt:
-            print("\n(type /exit to quit)")
-            continue
-        if not line:
-            continue
-        try:
-            if link and not link.alive() and line not in ("/exit", "/quit"):
-                print(paint("The tunnel dropped.", "yellow"))
-                connect(link)
-            if line.startswith("/"):
-                first, began = len(client.history), time.monotonic()
-                if not command(session, line):
-                    return
-                if line.startswith("/plan "):
-                    turn_summary(session, first, time.monotonic() - began)
+    try:
+        while True:
+            for job in session.jobs.news():
+                print(paint(f"  {SYM['dot']} background job {job.number} {job.status()}: "
+                            f"{clean(tasklog.short(job.command, 50))}  (/jobs output {job.number})", "yellow"))
+            queue = session.queue
+            if len(queue) and not queue.held:
+                line = queue.next()
+                print("\n" + paint(f"Next in the queue ({len(queue)} more waiting):", "dim"))
+                print(style(SYM["prompt"], "accent") + " " + clean(line))
             else:
-                first, began = len(client.history), time.monotonic()
-                (session.plan if session.plan_mode else session.send)(line)
-                turn_summary(session, first, time.monotonic() - began)
-        except KeyboardInterrupt:
-            print()
-        except (gitops.GitError, OSError) as e:
-            print(paint(f"Error: {e}", "red"))
+                try:
+                    line = prompt.read(leftover.pop() if leftover else "")
+                except EOFError:
+                    print()
+                    return
+                except KeyboardInterrupt:
+                    print("\n(type /exit to quit)")
+                    continue
+            if not line:
+                continue
+            try:
+                if link and not link.alive() and line not in ("/exit", "/quit"):
+                    print(paint("The tunnel dropped.", "yellow"))
+                    connect(link)
+                if line.startswith("/"):
+                    first, began = len(client.history), time.monotonic()
+                    if not command(session, line):
+                        return
+                    if line.startswith("/plan "):
+                        turn_summary(session, first, time.monotonic() - began)
+                else:
+                    first, began = len(client.history), time.monotonic()
+                    with typing_ahead(session, leftover):
+                        (session.plan if session.plan_mode else session.send)(line)
+                    turn_summary(session, first, time.monotonic() - began)
+                    pause_queue(session)
+            except KeyboardInterrupt:
+                print()
+                pause_queue(session, stopped=True)
+            except (gitops.GitError, OSError) as e:
+                print(paint(f"Error: {e}", "red"))
+    finally:
+        session.jobs.stop_all()
+
+
+leftover = []  # text half typed when the last task ended, offered again at the next prompt
+
+
+@contextlib.contextmanager
+def typing_ahead(session, keep):
+    """Let the user type while the agent works; what they send is queued."""
+    ahead = typeahead.TypeAhead(session.queue, enabled=key_by_key())
+    session.ui.spinner.extra = lambda room: typeahead.hint(ahead, room)
+    try:
+        with ahead:
+            yield
+    finally:
+        session.ui.spinner.extra = None
+        if ahead.text():
+            keep.append(ahead.text())
+
+
+def pause_queue(session, stopped=False):
+    """A task that was stopped or did not finish holds the rest of the queue back."""
+    queue = session.queue
+    if len(queue) and (stopped or session.last_outcome != "finished"):
+        queue.held = True
+        print(paint(f"Queue paused: {len(queue)} message(s) waiting. /queue run continues, /queue clear drops them.",
+                    "yellow"))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@ import codecs
 import os
 import select
 import sys
+import time
 
 CTRL = {"\x01": "ctrl-a", "\x03": "ctrl-c", "\x04": "ctrl-d", "\x05": "ctrl-e", "\x08": "backspace",
         "\t": "tab", "\n": "newline", "\x0b": "ctrl-k", "\x0c": "ctrl-l", "\r": "enter",
@@ -14,6 +15,38 @@ SEQUENCES = {"[A": "up", "[B": "down", "[C": "right", "[D": "left", "[H": "home"
              "[1~": "home", "[4~": "end", "[7~": "home", "[8~": "end", "[3~": "delete",
              "[Z": "shift-tab", "[1;5C": "word-right", "[1;5D": "word-left", "\r": "newline"}
 PASTE_START, PASTE_END = "[200~", "\x1b[201~"
+
+last_key = 0.0  # when the type-ahead reader last saw a key
+
+
+def settle(source, quiet=0.8, longest=10.0):
+    """Before asking a question: if the user was typing a moment ago, throw away keys until they stop,
+    so that the rest of a sentence typed ahead is not taken as an answer."""
+    if time.monotonic() - last_key > 1.0:
+        return
+    end = time.monotonic() + longest
+    calm = time.monotonic() + quiet
+    while time.monotonic() < min(calm, end):
+        if source.poll() is not None:
+            calm = time.monotonic() + quiet
+        else:
+            time.sleep(0.03)
+
+
+watcher = None  # the TypeAhead reading keys while the agent works, which makes way for any other reader
+
+
+class Hold:
+    """What every reader does on entering and leaving: make way for the type-ahead reader."""
+    signals = False
+
+    def _pause(self):
+        if watcher and not self.signals:
+            watcher.pause()
+
+    def _resume(self):
+        if watcher and not self.signals:
+            watcher.resume()
 
 
 def decode(read):
@@ -42,21 +75,38 @@ def decode(read):
     return SEQUENCES.get(sequence)
 
 
-class PosixKeys:
+class PosixKeys(Hold):
+    def __init__(self, signals=False):
+        self.signals = signals  # keep Ctrl+C working as a signal
+
     def __enter__(self):
+        self._pause()
         import termios
         self.termios = termios
         self.fd = sys.stdin.fileno()
         self.saved = termios.tcgetattr(self.fd)
         raw = termios.tcgetattr(self.fd)
         raw[0] &= ~(termios.ICRNL | termios.IXON)
-        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN)
+        raw[3] &= ~(termios.ICANON | termios.ECHO | termios.IEXTEN | (0 if self.signals else termios.ISIG))
         raw[6][termios.VMIN], raw[6][termios.VTIME] = 1, 0
+        self.raw = raw
         termios.tcsetattr(self.fd, termios.TCSADRAIN, raw)
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.pending = ""
         sys.stdout.write("\033[?2004h")  # ask for pastes to be marked, so their newlines do not submit
         return self
+
+    def refresh(self):
+        """Back to this reader's mode after another reader has been and gone."""
+        self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.raw)
+        sys.stdout.write("\033[?2004h")
+        sys.stdout.flush()
+
+    def poll(self):
+        """The next key if one is waiting, else None. Never blocks for long."""
+        if not self.pending and not select.select([self.fd], [], [], 0)[0]:
+            return None
+        return decode(self._char)
 
     def flush(self):
         """Throw away keys pressed before now."""
@@ -67,6 +117,7 @@ class PosixKeys:
         sys.stdout.write("\033[?2004l")
         sys.stdout.flush()
         self.termios.tcsetattr(self.fd, self.termios.TCSADRAIN, self.saved)
+        self._resume()
 
     def _char(self, wait):
         while not self.pending:
@@ -103,10 +154,14 @@ def windows_key(code, char, state):
     return ("char", char) if char.isprintable() and char else None  # includes AltGr characters
 
 
-class WindowsKeys:
+class WindowsKeys(Hold):
     """Reads console key events, which (unlike msvcrt) tell Shift+Tab apart from Tab."""
 
+    def __init__(self, signals=False):
+        self.signals = signals  # keep Ctrl+C working as a signal
+
     def __enter__(self):
+        self._pause()
         import ctypes
         from ctypes import wintypes
 
@@ -128,10 +183,25 @@ class WindowsKeys:
         self.saved = wintypes.DWORD()
         if not self.kernel.GetConsoleMode(self.handle, ctypes.byref(self.saved)):
             raise OSError("not a Windows console")
-        # off: Ctrl+C as a signal, line buffering, echo, and keys as escape sequences
-        self.kernel.SetConsoleMode(self.handle, self.saved.value & ~(0x1 | 0x2 | 0x4 | 0x200))
+        # off: Ctrl+C as a signal (unless kept), line buffering, echo, and keys as escape sequences
+        self.mode = self.saved.value & ~((0 if self.signals else 0x1) | 0x2 | 0x4 | 0x200)
+        self.kernel.SetConsoleMode(self.handle, self.mode)
         self.queue = []
         return self
+
+    def refresh(self):
+        self.kernel.SetConsoleMode(self.handle, self.mode)
+
+    def poll(self):
+        """The next key if one is waiting, else None. Never blocks."""
+        record, count = self.Record(), self.wintypes.DWORD()
+        while True:
+            if not self.kernel.PeekConsoleInputW(self.handle, self.ctypes.byref(record), 1,
+                                                 self.ctypes.byref(count)) or not count.value:
+                return None
+            if record.EventType == 1 and record.Event.KeyEvent.bKeyDown:
+                return self.read()  # a key is there, so this does not wait
+            self.kernel.ReadConsoleInputW(self.handle, self.ctypes.byref(record), 1, self.ctypes.byref(count))
 
     def flush(self):
         """Throw away keys pressed before now."""
@@ -140,6 +210,7 @@ class WindowsKeys:
     def __exit__(self, *exc):
         # never leave the console without line input, echo and Ctrl+C, whatever it was before
         self.kernel.SetConsoleMode(self.handle, normal_mode(self.saved.value))
+        self._resume()
 
     def _next(self):
         record, count = self.Record(), self.wintypes.DWORD()
@@ -185,5 +256,6 @@ def repair():
         pass  # not a console
 
 
-def reader():
-    return WindowsKeys() if os.name == "nt" else PosixKeys()
+def reader(signals=False):
+    """A key reader to use in a with block. With signals, Ctrl+C still interrupts the program."""
+    return WindowsKeys(signals) if os.name == "nt" else PosixKeys(signals)

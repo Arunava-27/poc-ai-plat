@@ -57,7 +57,8 @@ def is_git_dir(part):
 
 SPECS = [contracts.spec(c) for c in (
     contracts.ListFiles, contracts.ReadFile, contracts.Search, contracts.WriteFile, contracts.EditFile,
-    contracts.RunCommand, contracts.FetchPage)]
+    contracts.RunCommand, contracts.StartBackground, contracts.ReadBackground, contracts.StopBackground,
+    contracts.FetchPage)]
 
 EDIT_TOOLS = {"write_file", "edit_file"}
 READ_TOOLS = {"list_files", "read_file", "search"}
@@ -190,16 +191,20 @@ class Workspace:
         full.parent.mkdir(parents=True, exist_ok=True)
         full.write_bytes(after.encode("utf-8"))
 
-    def run_command(self, command, timeout=120, input=""):
+    def command_line(self, command):
+        """(args, env, shell) for running a shell command in the way this computer needs."""
         bash = bash_override()
         if os.name == "nt" and not bash and "\n" in command.strip():
             # cmd.exe silently runs only the first line and can still report success
             raise ToolError("Commands must be a single line. Use the input argument for keyboard input.")
-        args, env = command, None
         if bash:
             # handed over in a variable, so that Windows argument quoting cannot alter it
-            args, env = [bash, "-c", 'eval "$POC_COMMAND"'], {**os.environ, "POC_COMMAND": command}
-        return execute(args, self.root, timeout, input, shell=not bash, env=env)
+            return [bash, "-c", 'eval "$POC_COMMAND"'], {**os.environ, "POC_COMMAND": command}, False
+        return command, None, True
+
+    def run_command(self, command, timeout=120, input=""):
+        args, env, shell = self.command_line(command)
+        return execute(args, self.root, timeout, input, shell=shell, env=env)
 
 
 def execute(args, cwd, timeout, input="", shell=False, env=None, stopped=None):

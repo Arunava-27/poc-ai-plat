@@ -4,6 +4,7 @@
 """
 import json
 import os
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
@@ -41,6 +42,7 @@ class Handler(BaseHTTPRequestHandler):
         for message in request["messages"]:
             step = 0 if message["role"] == "user" else step + (message["role"] == "assistant")
         message = SCRIPT[min(step, len(SCRIPT) - 1)]
+        time.sleep(float(os.environ.get("FAKE_MODEL_DELAY", "0")))  # to have time to type while it works
         if request.get("stream"):
             self.stream(message)
         else:

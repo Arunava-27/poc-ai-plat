@@ -5,7 +5,7 @@ import re
 import time
 import urllib.parse
 
-from . import contracts, lifecycle, project, tasklog, tools, web
+from . import contracts, jobs, lifecycle, project, tasklog, tools, typeahead, web
 from .lifecycle import State
 from .llm import LLMError
 from .permissions import Permissions, families, no_grants, runs_any_code
@@ -59,6 +59,9 @@ class Session:
 
     def __init__(self, root, client, ui, store=None, settings=None, log=None):
         self.ws = tools.Workspace(root)
+        self.jobs = jobs.Jobs()  # commands running in the background
+        self.queue = typeahead.Queue()  # messages typed while the agent was busy
+        self.last_outcome = "finished"
         self.client = client
         self.ui = ui
         self.store = store
@@ -268,6 +271,7 @@ class Session:
             self._close_open_calls()
             self.emit("error", text=f"Agent crashed: {e!r}")
         finally:
+            self.last_outcome = outcome
             during, spent = self.life.state.value, self.life.spent()
             self.life.to(State.ENDED)
             self.life = lifecycle.Outside()
@@ -512,10 +516,21 @@ class Session:
                 self.failed.clear()
                 self.emit("tool", name=name, summary=path, status="ok", detail="")
                 return f"Saved {path}."
-            if isinstance(request, contracts.RunCommand):
-                command, typed = request.command, request.input
+            if isinstance(request, contracts.ReadBackground):
+                step.target = f"job {request.job}"
+                job = self.jobs.get(request.job)
+                return f"Job {job.number} ({job.command}) is {job.status()}.\n" + job.tail(request.lines)
+            if isinstance(request, contracts.StopBackground):
+                step.target = f"job {request.job}"
+                job = self.jobs.get(request.job)
+                job.kill()
+                self.emit("tool", name=name, summary=f"job {job.number}: {job.command}", status="ok", detail="")
+                return f"Job {job.number} {job.status()}.\n" + job.tail(10)
+            if isinstance(request, (contracts.RunCommand, contracts.StartBackground)):
+                background = isinstance(request, contracts.StartBackground)
+                command, typed = request.command, getattr(request, "input", "")
                 step.target = command
-                key = ("command", command.strip(), typed.strip())
+                key = ("command", command.strip(), typed.strip(), background)
                 refusal = self._blocked(name, command, key, step)
                 if refusal:
                     return refusal
@@ -531,12 +546,18 @@ class Session:
                     self.emit("info", text="Allowed by your permissions, so it runs without asking.")
                 else:
                     asking = {"type": "command", "command": command, "input": typed, "web": self.web_read,
-                              "folder": str(self.ws.root),
+                              "folder": str(self.ws.root), "background": background,
                               "unreviewed": not trusting and not self.web_read}
                     if not self._permit(asking, self._command_grants(command, typed) if trusting else [], step):
                         self.rejected.add(key)
                         self.emit("tool", name=name, summary=command, status="rejected", detail="")
                         return "The user rejected this command. It was not run."
+                if background:
+                    args, env, shell = self.ws.command_line(command)
+                    job = self.jobs.start(self.ws.root, args, env, shell, command)
+                    self.emit("tool", name=name, summary=command, status="ok", detail=f"job {job.number}")
+                    return (f"Started job {job.number}. It keeps running until it ends or you call "
+                            f"stop_background. Read its output with read_background.")
                 self.ui.thinking("running command")
                 result = self.ws.run_command(command, timeout=self.life.timeout(120), input=typed)
                 step.detail = result.split("\n", 1)[0]

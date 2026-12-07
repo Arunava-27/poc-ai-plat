@@ -30,6 +30,8 @@ COMMANDS = [
     ("/auto", "on|off", "accept edits without asking (commands always ask)", False),
     ("/init", "", "make this folder a git repository", True),
     ("/think", "on|hidden|off", "show the model's thinking, hide it, or turn it off", False),
+    ("/queue", "[add|remove|clear|run]", "messages waiting for the agent (type while it works)", True),
+    ("/jobs", "[output n|stop n|stop all]", "commands the agent runs in the background", True),
     ("/clear", "", "clear the screen; the conversation is kept", True),
     ("/new", "", "start a fresh conversation", True),
     ("/sessions", "", "saved conversations for this folder", True),
@@ -45,7 +47,7 @@ COMMANDS = [
 CHOICES = {"/plan": ["on", "off"], "/mode": ["ask", "auto", "plan"], "/auto": ["on", "off"],
            "/think": ["on", "hidden", "off"], "/autocompact": ["on", "off"],
            "/permissions": ["allow", "deny", "share", "remove", "clear"], "/config": ["init", "set", "unset"],
-           "/tasks": ["stats"],
+           "/tasks": ["stats"], "/queue": ["add", "remove", "clear", "run"], "/jobs": ["output", "stop"],
            "/limits": ["requests", "minutes", "tokens", "reply", "reset"]}
 
 MENTION = re.compile(r'(?<!\S)@(?:"([^"\n]*)|([^\s"]*))$')

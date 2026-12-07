@@ -45,7 +45,8 @@ SYM = ({"tl": "╭", "tr": "╮", "bl": "╰", "br": "╯", "h": "─", "v": "�
 FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏" if UNICODE and (os.name != "nt" or "WT_SESSION" in os.environ) else "|/-\\"
 
 LABELS = {"list_files": "List", "read_file": "Read", "search": "Search", "write_file": "Write",
-          "edit_file": "Edit", "run_command": "Run", "propose_plan": "Plan",
+          "edit_file": "Edit", "run_command": "Run", "start_background": "Start", "read_background": "Job",
+          "stop_background": "Stop", "propose_plan": "Plan",
           "fetch_page": "Fetch"}
 
 
@@ -68,13 +69,15 @@ def width():
     return max(40, min(shutil.get_terminal_size().columns - 1, 240))
 
 
-def disclosure(folder, remembering=True):
+def disclosure(folder, remembering=True, background=False):
     """What the user must know before letting a command run. It is not sandboxed or undoable."""
     who = os.environ.get("USER") or os.environ.get("USERNAME") or "your user"
     where = f" in {clean(folder)}" if folder else ""
     lines = [f"Runs on this computer as {clean(who)}{where}, with all the access you have.",
              "It can read, change or delete any file you can reach, use the network and install software.",
              "/undo reverts the agent's file edits, not what a command does."]
+    if background:
+        lines.insert(1, "It keeps running after the agent finishes, until it ends, you stop it (/jobs) or you quit.")
     if remembering:
         lines.append("Session lasts until you quit. Project is remembered for this folder (/permissions).")
     else:
@@ -162,6 +165,7 @@ class Spinner:
         self.done = threading.Event()
         self.lock = threading.Lock()
         self.label = ""
+        self.extra = None  # text to show after the elapsed time: extra(room) -> str
 
     def start(self, label):
         self.stop()
@@ -178,7 +182,10 @@ class Spinner:
         for frame in itertools.cycle(FRAMES):
             seconds = int(time.monotonic() - began)
             hint = "Ctrl+C to stop" if seconds < 90 else "slow: check poc-monitor on the model machine"
-            line = f"{frame} {self.label} {seconds}s  ({hint})"[:width() - 1]
+            line = f"{frame} {self.label} {seconds}s  ({hint})"
+            if self.extra:
+                line += self.extra(max(0, width() - len(line) - 1))
+            line = line[:width() - 1]
             with self.lock:
                 if done.is_set():
                     return
@@ -244,6 +251,7 @@ def ask(question, lower=True):
             try:  # the same way the input box reads, rather than relying on the console's line mode
                 with keys.reader() as source:
                     source.flush()
+                    keys.settle(source)
                     sys.stdout.write(question)
                     sys.stdout.flush()
                     answer = read_answer(source)
@@ -306,6 +314,7 @@ def choose(question, options):
         try:
             with keys.reader() as source:
                 source.flush()
+                keys.settle(source)
                 drawn = [False]
 
                 def draw(selected):
@@ -496,7 +505,9 @@ class TerminalUI:
             print(paint("Everything in the address is sent to that site.", "dim"))
             question, once = "Fetch it?", "Yes, fetch it once"
         else:
-            print("\n" + style(SYM["dot"], "yellow") + " " + style("The agent wants to run a command", "bold"))
+            title = ("The agent wants to start a command in the background" if request.get("background")
+                     else "The agent wants to run a command")
+            print("\n" + style(SYM["dot"], "yellow") + " " + style(title, "bold"))
             lines = [(line, None) for line in request["command"].split("\n")]
             if request.get("input"):  # part of what is being approved, so it must be shown
                 lines.append(("with this typed into it:", "dim"))
@@ -505,7 +516,8 @@ class TerminalUI:
             if request.get("unreviewed"):
                 web = "Asking because edits are being applied without your review."
             print()
-            for line in disclosure(request.get("folder", ""), bool(request.get("grants"))):
+            for line in disclosure(request.get("folder", ""), bool(request.get("grants")),
+                                   bool(request.get("background"))):
                 print(paint(line, "yellow" if line.startswith("Runs") else "dim"))
             for note in (request.get("note"), web):
                 if note:

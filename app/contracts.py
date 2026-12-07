@@ -68,6 +68,31 @@ class RunCommand:
 
 
 @dataclass(frozen=True)
+class StartBackground:
+    name: ClassVar[str] = "start_background"
+    about: ClassVar[str] = ("Start a one-line command that keeps running in the background, such as a dev server, "
+                            "a file watcher or a slow test run, and carry on. It returns a job number. Read its "
+                            "output with read_background and end it with stop_background. For a command that "
+                            "finishes soon, use run_command instead.")
+    command: str
+
+
+@dataclass(frozen=True)
+class ReadBackground:
+    name: ClassVar[str] = "read_background"
+    about: ClassVar[str] = "Show whether a background job is still running and the last lines of its output."
+    job: int
+    lines: int = 40
+
+
+@dataclass(frozen=True)
+class StopBackground:
+    name: ClassVar[str] = "stop_background"
+    about: ClassVar[str] = "Stop a background job and everything it started."
+    job: int
+
+
+@dataclass(frozen=True)
 class FetchPage:
     name: ClassVar[str] = "fetch_page"
     about: ClassVar[str] = ("Read one public web page as text. The user approves each address. "
@@ -83,7 +108,8 @@ class ProposePlan:
     steps: list[str]
 
 
-Call = ListFiles | ReadFile | Search | WriteFile | EditFile | RunCommand | FetchPage | ProposePlan
+Call = (ListFiles | ReadFile | Search | WriteFile | EditFile | RunCommand | StartBackground | ReadBackground
+        | StopBackground | FetchPage | ProposePlan)
 CONTRACTS: dict[str, type] = {c.name: c for c in typing.get_args(Call)}
 SCHEMA_TYPES = {str: {"type": "string"}, int: {"type": "integer"},
                 list[str]: {"type": "array", "items": {"type": "string"}}}

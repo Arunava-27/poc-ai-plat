@@ -177,6 +177,8 @@ the agent.
 | `/auto on\|off` | Toggle auto-accept for edits |
 | `/init` | Make the folder a git repository |
 | `/think on\|hidden\|off` | Same choice as `--think`; `off` is fastest, with less careful answers |
+| `/queue [add\|remove\|clear\|run]` | Messages waiting for the agent (see below) |
+| `/jobs [output n\|stop n\|stop all]` | Commands the agent runs in the background (see below) |
 | `/clear` | Clear the screen. The conversation and what the agent remembers are kept |
 | `/new` | Start a fresh conversation |
 | `/sessions`, `/resume [n]` | List and continue saved conversations |
@@ -209,6 +211,34 @@ prompts, files the agent read and command output to that service, unlike a model
 machine. To add another backend, subclass `Provider`, set `kind`, and list it in `kinds()`.
 Thinking text is shown only by providers that stream it; the Anthropic provider does not ask for it.
 `poc-bench` still measures the `openai` provider only.
+
+### Typing while the agent works
+
+You do not have to wait. While the agent is working, type a message and press Enter: it joins a
+queue and is sent, one message after another, when the agent has finished. What you are typing and
+how many messages are queued show on the line that says the agent is thinking.
+
+- `/queue` lists the waiting messages, `/queue remove 2` drops one, `/queue clear` drops all, and
+  `/queue add <message>` adds one from the prompt.
+- If you stop a task with Ctrl+C, or it ends without finishing (a limit, a model error), the queue
+  pauses instead of carrying on. `/queue run` continues; `/queue clear` drops it.
+- A queued message is an ordinary request: the agent still asks before every edit and command.
+- Anything the agent asks you is answered only by keys pressed afterwards. Keys you were typing a
+  moment before the question appeared are thrown away, so the end of a sentence you were typing
+  can never answer it. A half-typed message is offered again at the next prompt.
+- Without a real terminal (or with `POC_PLAIN` set) there is no type-ahead; `/queue add` still works.
+
+### Background commands
+
+For a server, a watcher or a slow test run, the agent can start a command in the background and
+carry on. It asks you first, like any command, with a notice that the command keeps running until
+it ends, you stop it, or you quit. It can then read the latest output and stop it.
+
+- `/jobs` lists them, `/jobs output 1` shows the latest output, `/jobs stop 1` or `/jobs stop all`
+  ends them. You are told at the next prompt if one ended by itself.
+- At most 5 run at once, each keeps its last 100,000 characters of output, and all are stopped when
+  poc-agent exits. Ctrl+C stops the agent's task, not the jobs.
+- Allowing "this command" for the session or project covers starting it in the background too.
 
 ### Running commands
 

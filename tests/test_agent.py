@@ -16,8 +16,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
-from app import (bench, cli, complete, contracts, editor, gitops, keys, lifecycle, monitor, project,
-                 tasklog, tools, tunnel, ui, usage, web)
+from app import (bench, cli, complete, contracts, editor, gitops, jobs, keys, lifecycle, monitor, project,
+                 tasklog, tools, tunnel, typeahead, ui, usage, web)
 from app.agent import Session, numbered_lines, plan_steps
 from app.permissions import Permissions, families, runs_any_code
 from app.llm import LLMClient, LLMError, normalise
@@ -746,6 +746,171 @@ class PlanTests(Scripted):
         self.assertEqual(self.ui.requests, [])
         answered = [m for m in self.session.messages if m["role"] == "tool"]
         self.assertIn("cancelled", answered[-1]["content"])
+
+
+class QueueTests(Scripted):
+    def test_messages_wait_in_order_and_can_be_removed(self):
+        queue = typeahead.Queue()
+        self.assertEqual([queue.add("  one "), queue.add(""), queue.add("two"), queue.add("three")], [1, 1, 2, 3])
+        self.assertEqual(queue.remove(2), "two")
+        self.assertIsNone(queue.remove(9))
+        self.assertEqual((queue.next(), queue.next(), queue.next()), ("one", "three", None))
+
+    def test_typed_keys_become_messages(self):
+        ahead = typeahead.TypeAhead(typeahead.Queue(), enabled=False)
+        for key in ("a", "b", "c"):
+            ahead.handle(("char", key))
+        ahead.handle("backspace")
+        self.assertEqual(ahead.text(), "ab")
+        ahead.handle("enter")
+        ahead.handle(("paste", "x\ny"))
+        ahead.handle("esc")
+        ahead.handle(("char", "z"))
+        self.assertEqual((ahead.queue.items, ahead.text()), (["ab"], "z"))
+        self.assertIn("1 queued", typeahead.hint(self._live(ahead), 60))
+
+    def _live(self, ahead):
+        ahead.source = object()  # as if the reader were running
+        return ahead
+
+    def test_a_question_makes_the_reader_step_aside_and_drops_half_typed_text(self):
+        ahead = typeahead.TypeAhead(typeahead.Queue(), enabled=False)
+        ahead.handle(("char", "y"))
+        ahead.pause()
+        self.assertFalse(ahead.gate.acquire(blocking=False))  # nothing can poll while a question is open
+        ahead.resume()
+        self.assertEqual(ahead.text(), "")
+        self.assertTrue(ahead.gate.acquire(blocking=False))
+
+    def test_keys_just_before_a_question_are_discarded_until_the_user_stops(self):
+        class Source:
+            def __init__(self):
+                self.waiting = 3
+
+            def poll(self):
+                self.waiting, left = max(0, self.waiting - 1), self.waiting
+                return ("char", "y") if left else None
+
+        source = Source()
+        keys.last_key = __import__("time").monotonic()
+        keys.settle(source, quiet=0.1, longest=2)
+        self.assertEqual(source.waiting, 0)
+        keys.last_key = 0.0
+        source.waiting = 3
+        keys.settle(source, quiet=0.1)  # nobody was typing, so nothing is thrown away
+        self.assertEqual(source.waiting, 3)
+
+    def test_queue_command(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.queue_command(self.session, "")
+            cli.queue_command(self.session, "add first thing")
+            cli.queue_command(self.session, "add second")
+            cli.queue_command(self.session, "remove 1")
+            cli.queue_command(self.session, "")
+            self.session.queue.held = True
+            cli.queue_command(self.session, "")
+            cli.queue_command(self.session, "run")
+            cli.queue_command(self.session, "clear")
+        text = out.getvalue()
+        self.assertIn("Nothing is queued", text)
+        self.assertIn("1. second", text)
+        self.assertIn("Paused", text)
+        self.assertFalse(self.session.queue.held)
+        self.assertEqual(len(self.session.queue), 0)
+
+    def test_a_task_that_did_not_finish_pauses_the_queue(self):
+        self.session.queue.add("later")
+        self.session.last_outcome = "finished"
+        with contextlib.redirect_stdout(io.StringIO()):
+            cli.pause_queue(self.session)
+        self.assertFalse(self.session.queue.held)
+        self.session.last_outcome = "out of budget"
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            cli.pause_queue(self.session)
+        self.assertTrue(self.session.queue.held)
+        self.assertIn("Queue paused", out.getvalue())
+
+
+class BackgroundJobTests(Scripted):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(self.session.jobs.stop_all)
+
+    def py(self, code):
+        return f'"{sys.executable}" -u -c "{code}"'
+
+    def test_the_new_tools_have_contracts(self):
+        self.assertEqual(contracts.parse("start_background", '{"command": "npm start"}').command, "npm start")
+        self.assertEqual(contracts.parse("read_background", '{"job": "2"}').lines, 40)
+        with self.assertRaises(contracts.ContractError):
+            contracts.parse("stop_background", "{}")
+        self.assertIn("start_background", [s["function"]["name"] for s in tools.SPECS])
+        self.assertNotIn("start_background", [s["function"]["name"] for s in tools.PLAN_SPECS])
+
+    def test_a_job_runs_on_while_its_output_is_read_and_it_is_stopped(self):
+        command = self.py("import time; print('up', flush=True); time.sleep(60)")
+        self.script(tool("start_background", command=command), ("started", []),
+                    tool("read_background", job=1), ("read", []),
+                    tool("stop_background", job=1), ("stopped", []))
+        self.ui.answers = [True]
+        self.session.send("start it")
+        self.assertEqual(self.ui.requests[0]["background"], True)
+        job = self.session.jobs.get(1)
+        deadline = __import__("time").monotonic() + 10
+        while "up" not in job.tail() and __import__("time").monotonic() < deadline:
+            __import__("time").sleep(0.05)
+        self.session.send("look")
+        self.session.send("stop it")
+        results = [m["content"] for m in self.session.messages if m["role"] == "tool"]
+        self.assertIn("Started job 1", results[0])
+        self.assertIn("running", results[1])
+        self.assertIn("stopped", results[2])
+        self.assertFalse(job.running)
+        self.assertEqual(self.session.jobs.news(), [])  # a job the user stopped is not news
+
+    def test_nothing_starts_without_approval_or_against_a_deny_rule(self):
+        self.script(tool("start_background", command="sleep 30"), ("no", []))
+        self.ui.answers = [False]
+        self.session.send("go")
+        self.assertEqual(self.session.jobs.jobs, [])
+        self.session.permissions.add("deny", "run", "sleep *")
+        self.script(tool("start_background", command="sleep 40"), ("no", []))
+        self.session.send("again")
+        self.assertEqual(self.session.jobs.jobs, [])
+        self.assertEqual(len(self.ui.requests), 1)
+
+    def test_a_job_that_ends_by_itself_is_reported_once(self):
+        job = self.session.jobs.start(self.root, *self.session.ws.command_line(self.py("print('done')")),
+                                      "print done")
+        job.proc.wait(10)
+        job.reader.join(5)
+        self.assertEqual(self.session.jobs.news(), [job])
+        self.assertEqual(self.session.jobs.news(), [])
+        self.assertIn("exited with code 0", job.status())
+        self.assertIn("done", job.tail())
+
+    def test_jobs_command_and_the_limit_on_running_jobs(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            cli.jobs_command(self.session, "")
+            for _ in range(jobs.MAX_RUNNING):
+                self.session.jobs.start(self.root, *self.session.ws.command_line(self.py("import time; time.sleep(60)")), "sleeper")
+            cli.jobs_command(self.session, "")
+            cli.jobs_command(self.session, "stop 1")
+            cli.jobs_command(self.session, "output 2")
+            cli.jobs_command(self.session, "stop 99")
+            cli.jobs_command(self.session, "stop all")
+        text = out.getvalue()
+        self.assertIn("No background jobs", text)
+        self.assertIn("running for", text)
+        self.assertIn("job 1 stopped", text)
+        self.assertIn("There is no job 99", text)
+        self.assertEqual(self.session.jobs.running(), [])
+        for _ in range(jobs.MAX_RUNNING):
+            self.session.jobs.start(self.root, *self.session.ws.command_line(self.py("import time; time.sleep(60)")), "sleeper")
+        with self.assertRaises(tools.ToolError):
+            self.session.jobs.start(self.root, *self.session.ws.command_line("echo hi"), "one too many")
 
 
 class ClearTests(Scripted):
